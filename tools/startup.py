@@ -47,6 +47,8 @@ def statement(word, addr):
     op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
     disp = struct.unpack('<h', struct.pack('<H', word & 65535))[0]
     ea = f'(uint32_t)r[{rs}].low + (uint32_t)({disp})'
+    if op == 11:
+        return f'r[{rt}].low = r[{rs}].low < (uint64_t)(int64_t)({disp});'
     if op in (43, 63):
         return f'write_guest({ea}, {4 if op == 43 else 8}, r[{rt}].low);'
     if op == 35:
@@ -221,19 +223,24 @@ def main():
                            calls={0x109ef0: 'search_wrapper'}, syscall='search_syscall')
         for name, start, end, calls, exits in [
             ('call_timer', 0x10a060, 0x10a068, {}, (0x10a528,)),
-            ('timer_entry', 0x10a528, 0x10a5c8,
-             {0x10a4c0: 'set_handler', 0x10a4d0: 'copy_wrapper', 0x100fe0: 'flush_cache'},
-             (0x10a518, 0x10a5e8)),
+            ('timer_entry', 0x10a528, 0x10a5fc,
+             {0x10a4c0: 'set_handler', 0x10a4d0: 'copy_wrapper', 0x100fe0: 'flush_cache',
+              0x10a518: 'lookup_wrapper'}, ()),
             ('flush_cache', 0x100fe0, 0x100ff0, {}, ()),
             ('set_handler', 0x10a4c0, 0x10a4d0, {}, ()),
             ('copy_wrapper', 0x10a4d0, 0x10a4e0, {}, ()),
             ('copy_handler', 0x10a4e0, 0x10a518, {}, ()),
-            ('timer_return', 0x10a5e8, 0x10a5fc, {}, ()),
+            ('lookup_wrapper', 0x10a518, 0x10a528, {}, ()),
         ]:
             with (build/f'{name}.inc').open('w') as generated:
-                syscall = 'copy_syscall' if name == 'copy_wrapper' else 'runtime_syscall'
+                syscall = {'copy_wrapper': 'copy_syscall', 'lookup_wrapper': 'lookup_syscall'}.get(
+                    name, 'runtime_syscall')
                 emit_block(elf, offset, base, start, end, generated,
                            calls=calls, exits=exits, syscall=syscall)
+        # Decode the 56-byte lookup leaf at its guest execution address.
+        with (build/'lookup_handler.inc').open('w') as generated:
+            emit_block(elf, offset + 0x3e82a0 - base, 0x80076000,
+                       0x80076000, 0x80076038, generated)
     exe = build/'startup-host'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
                     '-I', str(build), str(ROOT/'src/startup_probe.c'), '-o', str(exe)], check=True)

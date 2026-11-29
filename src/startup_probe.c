@@ -113,11 +113,28 @@ static unsigned copy_wrapper(void) {
 static unsigned flush_cache(void) {
 #include "flush_cache.inc"
 }
+static unsigned lookup_handler(void) {
+#include "lookup_handler.inc"
+}
+
+static unsigned lookups;
+static void lookup_syscall(unsigned pc, void *regs, unsigned char *memory) {
+    if (pc != 0x10a51c || regs != r || memory != ram || copies != 2 || lookups >= 6 ||
+        (unsigned)r[3].low != 0x5b || registered_handler(0x5b) != 0x80076000 ||
+        memcmp(ram + 0x76000, ram + 0x3e82a0, 0x740)) abort();
+    // Check each lookup against the original ELF table, before SetSyscall consumes v0.
+    unsigned source = 0x3e82a0 + 0x710 + 8*lookups;
+    if ((uint32_t)r[4].low != read_guest(source, 4)) abort();
+    run_leaf(lookup_handler);
+    if (r[2].low != sx32((uint32_t)read_guest(source + 4, 4))) abort();
+    ++lookups;
+}
+
+static unsigned lookup_wrapper(void) {
+#include "lookup_wrapper.inc"
+}
 static unsigned timer_entry(void) {
 #include "timer_entry.inc"
-}
-static unsigned timer_return(void) {
-#include "timer_return.inc"
 }
 #endif
 
@@ -192,15 +209,23 @@ int main(void) {
     if (call_timer() != 0x10a528) return 1;
     pc = timer_entry();
     if (timer_reads != 1 || timer_mode != (compare_test ? 0x100u : 0u)) return 1;
+    if (pc != 0x10a068 || r[29].low != 0x1fffff0 || r[31].low != pc) return 1;
     if (compare_test) {
-        if (copies != 0 || pc != 0x10a5e8 || timer_return() != 0x10a068 || r[29].low != 0x1fffff0 ||
-            registered_handler(0x5a) != 0x109e78) return 1;
-        pc = 0x10a068;
-    } else if (copies != 2 || pc != 0x10a518 || r[4].low != 0xfc || r[31].low != 0x10a5c8 ||
-               registered_handler(0x5b) != 0x80076000 || registered_handler(0x5a) != 0x10a4e0 ||
-               memcmp(ram + 0x76000, ram + 0x3e82a0, 0x740) ||
-               memcmp(ram + 0x82000, ram + 0x3e89e0, 0x28)) return 1;
-    fprintf(report, "Timer 3 mode=%03x copies=%u next_pc=%08x\n", timer_mode, copies, pc);
+        if (copies || lookups || registered_handler(0x5a) != 0x109e78) return 1;
+    } else {
+        if (copies != 2 || lookups != 6 || registered_handler(0x5a) != 0x10a4e0 ||
+            memcmp(ram + 0x76000, ram + 0x3e82a0, 0x740) ||
+            memcmp(ram + 0x82000, ram + 0x3e89e0, 0x28)) return 1;
+        for (unsigned i = 0; i < lookups; ++i) {
+            unsigned entry = 0x3e89b0 + 8*i;
+            uint32_t id = read_guest(entry, 4), handler = read_guest(entry + 4, 4);
+            if (registered_handler(id) != handler || read_guest(table + 4*id, 4) != handler)
+                return 1;
+            fprintf(report, "Guest lookup 0x%x -> 0x%08x verified\n", id, handler);
+        }
+    }
+    fprintf(report, "Timer 3 mode=%03x copies=%u lookups=%u next_pc=%08x\n",
+            timer_mode, copies, lookups, pc);
 #endif
     fflush(report);
 #ifdef STARTUP_PS4
