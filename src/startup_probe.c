@@ -47,7 +47,7 @@ extern void guest_set_eie(int enabled);
 extern unsigned timer2_read(unsigned addr);
 extern void timer2_write(unsigned addr, unsigned value);
 extern unsigned long long deliver_timer2(void *regs);
-static unsigned timer_reads, timer_mode, active_block;
+static unsigned timer_reads, timer_mode, active_block, device_touched;
 
 uint64_t read_guest(uint32_t addr, unsigned width) {
     uint64_t value = 0;
@@ -77,6 +77,7 @@ void write_guest(uint32_t addr, unsigned width, uint64_t value) {
     if ((addr & 0xe0000000u) == 0xa0000000u) addr &= 0x1fffffffu;
     if ((addr >= 0x10000000u && addr < 0x14000000u) ||
         (addr >= 0x70000000u && addr < 0x70004000u)) {
+        device_touched = 1;
         write_device(addr, width, value);
         return;
     }
@@ -244,7 +245,7 @@ static unsigned translated_block(unsigned pc, unsigned *syscall_pc, unsigned *un
     }
 }
 
-unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, uint32_t *fcr31, uint64_t *hi0, uint64_t *lo0, uint64_t *hi1, uint64_t *lo1, uint32_t *sa_reg, void *vu_vf, void *vu_acc, float *vu_q, unsigned *syscall_pc, unsigned *unknown_pc) {
+unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, uint32_t *fcr31, uint64_t *hi0, uint64_t *lo0, uint64_t *hi1, uint64_t *lo1, uint32_t *sa_reg, void *vu_vf, void *vu_acc, float *vu_q, unsigned max_blocks, unsigned *executed, unsigned *syscall_pc, unsigned *unknown_pc) {
     memcpy(r, regs, sizeof(r));
     memcpy(f, fpr, sizeof(f));
     acc = *facc;
@@ -258,9 +259,17 @@ unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, u
     vf[0][0] = 0.0f; vf[0][1] = 0.0f; vf[0][2] = 0.0f; vf[0][3] = 1.0f;
     memcpy(vacc, vu_acc, sizeof(vacc));
     vq = *vu_q;
-    active_block = pc;
-    unsigned next = translated_block(pc, syscall_pc, unknown_pc);
-    r[0] = (Reg){0, 0};
+    unsigned next = pc;
+    unsigned count = 0;
+    if (max_blocks == 0) max_blocks = 1;
+    while (count < max_blocks) {
+        active_block = next;
+        device_touched = 0;
+        next = translated_block(next, syscall_pc, unknown_pc);
+        r[0] = (Reg){0, 0};
+        ++count;
+        if (*syscall_pc || *unknown_pc || !next || next == 0x101a60 || device_touched) break;
+    }
     vf[0][0] = 0.0f; vf[0][1] = 0.0f; vf[0][2] = 0.0f; vf[0][3] = 1.0f;
     memcpy(regs, r, sizeof(r));
     memcpy(fpr, f, sizeof(f));
@@ -274,6 +283,7 @@ unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, u
     memcpy(vu_vf, vf, sizeof(vf));
     memcpy(vu_acc, vacc, sizeof(vacc));
     *vu_q = vq;
+    *executed = count;
     return next;
 }
 

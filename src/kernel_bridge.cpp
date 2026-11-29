@@ -167,7 +167,7 @@ static void timer_callback(uint8_t *memory, R5900Context *ctx, PS2Runtime *runti
         throw std::runtime_error("IRQ handler did not return with restored stack");
     returned_irq = true;
 }
-extern "C" unsigned execute_guest_block(unsigned, void *, float *, float *, uint32_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, void *, void *, float *, unsigned *, unsigned *);
+extern "C" unsigned execute_guest_block(unsigned, void *, float *, float *, uint32_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, void *, void *, float *, unsigned, unsigned *, unsigned *, unsigned *);
 extern "C" unsigned char *guest_ram();
 static unsigned blocks_executed;
 static bool windowed_mode() {
@@ -569,22 +569,25 @@ static void pump_window(PS2Runtime& runtime) {
 }
 static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     const auto pc = ctx->pc;
-    unsigned syscall_pc = 0, unknown = 0;
+    unsigned syscall_pc = 0, unknown = 0, executed = 0;
     if (pc == 0x101a60) worker_ran = runtime->eeScheduler().currentThreadId() == 2;
-    ctx->pc = execute_guest_block(pc, ctx->r, ctx->f, &ctx->f_acc, &ctx->fcr31, &ctx->hi, &ctx->lo, &ctx->hi1, &ctx->lo1, &ctx->sa, ctx->vu0_vf, &ctx->vu0_acc, &ctx->vu0_q, &syscall_pc, &unknown);
-    ++blocks_executed;
+    const unsigned max_blocks = windowed_mode() ? 256u :
+        std::min(256u, blocks_executed < block_limit() ? block_limit() - blocks_executed : 1u);
+    ctx->pc = execute_guest_block(pc, ctx->r, ctx->f, &ctx->f_acc, &ctx->fcr31, &ctx->hi, &ctx->lo, &ctx->hi1, &ctx->lo1, &ctx->sa, ctx->vu0_vf, &ctx->vu0_acc, &ctx->vu0_q, max_blocks, &executed, &syscall_pc, &unknown);
+    const unsigned prev_blocks = blocks_executed;
+    blocks_executed += executed;
     static auto last_main = std::chrono::steady_clock::now();
     static unsigned last_main_block;
     if (runtime->eeScheduler().currentThreadId() == 1) last_main_block = blocks_executed;
     bool inactive = false;
-    if ((blocks_executed & 255u) == 0) {
+    if ((blocks_executed >> 8) != (prev_blocks >> 8)) {
         auto now = std::chrono::steady_clock::now();
-        if (blocks_executed - last_main_block < 256) last_main = now;
+        if (blocks_executed - last_main_block < 512) last_main = now;
         inactive = now - last_main >= std::chrono::seconds(5);
     }
-    if (blocks_executed % 1000000 == 0)
+    if ((blocks_executed / 1000000) != (prev_blocks / 1000000))
         fprintf(stderr, "EE progress blocks=%u pc=%08x ra=%08x\n",
-                blocks_executed, pc, getRegU32(ctx, 31));
+                blocks_executed, ctx->pc, getRegU32(ctx, 31));
     if (syscall_pc) {
         if (!quiet_mode())
             fprintf(stderr, "EE tid=%d syscall=%x at %08x\n", runtime->eeScheduler().currentThreadId(),
@@ -615,8 +618,8 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
             SET_GPR_U32(&leaf, 31, 0);
             unsigned steps = 0;
             while (handler) {
-                unsigned nested = 0, missing = 0;
-                handler = execute_guest_block(handler, leaf.r, leaf.f, &leaf.f_acc, &leaf.fcr31, &leaf.hi, &leaf.lo, &leaf.hi1, &leaf.lo1, &leaf.sa, leaf.vu0_vf, &leaf.vu0_acc, &leaf.vu0_q, &nested, &missing);
+                unsigned nested = 0, missing = 0, leaf_ran = 0;
+                handler = execute_guest_block(handler, leaf.r, leaf.f, &leaf.f_acc, &leaf.fcr31, &leaf.hi, &leaf.lo, &leaf.hi1, &leaf.lo1, &leaf.sa, leaf.vu0_vf, &leaf.vu0_acc, &leaf.vu0_q, 1u, &leaf_ran, &nested, &missing);
                 if (nested || missing || ++steps > 2048)
                     throw std::runtime_error("Unexpected flow in guest syscall leaf");
             }
@@ -654,7 +657,7 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
             runtime->eeScheduler().dispatchIrq(false, 0u);
         last_gs_irq_csr = unmasked;
     }
-    if (windowed_mode() && (blocks_executed & 4095u) == 0) {
+    if (windowed_mode() && ((blocks_executed >> 12) != (prev_blocks >> 12) || (blocks_executed - prev_blocks) >= 256)) {
         static auto last_draw = std::chrono::steady_clock::now();
         auto now = std::chrono::steady_clock::now();
         if (now - last_draw >= std::chrono::milliseconds(16)) {
