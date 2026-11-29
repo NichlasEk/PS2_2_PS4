@@ -188,6 +188,10 @@ def statement(word, addr):
         return f'r[{rt}].low = sx32(read_vclip());'
     if (word & ~(31 << 16)) == 0x48c09000:  # CTC2 $rt, $vi18 (CLIP)
         return f'write_vclip((uint32_t)r[{rt}].low);'
+    if (word & ~(31 << 16)) == 0x4840a800:  # CFC2 $rt, $vi21 (I)
+        return f'{{ float v = read_vi_reg(); uint32_t bits; memcpy(&bits, &v, 4); r[{rt}].low = sx32(bits); }}'
+    if (word & ~(31 << 16)) == 0x48c0a800:  # CTC2 $rt, $vi21 (I)
+        return f'write_vi_reg((uint32_t)r[{rt}].low);'
     if op == 18 and rs == 1 and (word & 0x7fe) == 0:  # QMFC2
         return f'vu_qmfc2({rt}, {rd});'
     if op == 18 and rs == 5 and (word & 0x7fe) == 0:  # QMTC2
@@ -198,6 +202,8 @@ def statement(word, addr):
         vfn = ((shift << 2) | (fn & 3)) if to_acc else fn
         if to_acc and vfn == 0x1f:  # VCLIPw
             return f'vu_vclip({rd}, {rt});'
+        if to_acc and vfn == 0x2f:  # VNOP
+            return ';'
         if to_acc and vfn == 0x38:  # VDIV
             return f'vq = guest_fdiv(vf[{rd}][{rs & 3}], vf[{rt}][{(rs >> 2) & 3}]);'
         if to_acc and vfn == 0x3b:  # VWAITQ
@@ -208,6 +214,9 @@ def statement(word, addr):
         q_ops = {0x1c: 2, 0x20: 0, 0x21: 3, 0x24: 1, 0x25: 4}
         if vfn in q_ops:
             return f'vu_arith({q_ops[vfn]}, {to_acc}, {shift}, {rd}, {rt}, {dest}, 2, 0);'
+        i_ops = {0x1e: 2, 0x22: 0, 0x23: 3, 0x26: 1, 0x27: 4}
+        if vfn in i_ops:
+            return f'vu_arith({i_ops[vfn]}, {to_acc}, {shift}, {rd}, {rt}, {dest}, 3, 0);'
         vec_ops = {0x28: 0, 0x29: 3, 0x2a: 2, 0x2c: 1, 0x2d: 4}
         if vfn in vec_ops:
             return f'vu_arith({vec_ops[vfn]}, {to_acc}, {shift}, {rd}, {rt}, {dest}, 0, 0);'

@@ -46,6 +46,8 @@ extern "C" void write_fbrst(unsigned value) {
 }
 extern "C" unsigned read_vclip() { return guest_context().vu0_clip_flags; }
 extern "C" void write_vclip(unsigned value) { guest_context().vu0_clip_flags = value & 0x00ffffffu; }
+extern "C" float read_vi_reg() { return guest_context().vu0_i; }
+extern "C" void write_vi_reg(uint32_t bits) { std::memcpy(&guest_context().vu0_i, &bits, 4); }
 extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
     kernel().memory().write128(addr, _mm_set_epi64x(high, low));
 }

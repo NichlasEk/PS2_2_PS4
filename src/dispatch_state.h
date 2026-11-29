@@ -21,6 +21,8 @@ unsigned read_fbrst(void);
 void write_fbrst(unsigned value);
 unsigned read_vclip(void);
 void write_vclip(unsigned value);
+float read_vi_reg(void);
+void write_vi_reg(uint32_t bits);
 void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high);
 void write_guest(uint32_t addr, unsigned width, uint64_t value);
 void store_zero(uint32_t addr, unsigned size);
@@ -164,11 +166,11 @@ enum {
     VU_ADD = 0, VU_SUB = 1, VU_MUL = 2, VU_MADD = 3, VU_MSUB = 4
 };
 
-// mode: 0 = vector ft, 1 = broadcast ft[bc], 2 = q register
+// mode: 0 = vector ft, 1 = broadcast ft[bc], 2 = q register, 3 = i register
 static inline void vu_arith(unsigned op, unsigned to_acc, unsigned fd, unsigned fs, unsigned ft,
                             unsigned dest, unsigned mode, unsigned bc) {
     float out[4];
-    float rhs_scalar = mode == 1 ? vf[ft][bc] : vq;
+    float rhs_scalar = mode == 1 ? vf[ft][bc] : (mode == 3 ? read_vi_reg() : vq);
     for (unsigned i = 0; i < 4; ++i) {
         if (!(dest & (8u >> i))) continue;
         float a = vf[fs][i];
