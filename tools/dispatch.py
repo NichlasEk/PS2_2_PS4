@@ -1,0 +1,155 @@
+"""Emit reachable guest basic blocks for the Linux scheduler."""
+from collections import deque
+import struct
+
+
+def generate(elf, offset, base, build, statement):
+    # Observed indirect calls, scheduler callbacks, relocated syscall entries
+    # and saved return addresses at the handoff from the startup probe.
+    pending = deque([
+        0x1001f0, 0x100b80, 0x101a60, 0x101be0, 0x102fe8, 0x1035c8,
+        0x103ac0, 0x1095f0, 0x10a080, 0x18cf40, 0x18d380, 0x18eff0,
+        0x18f630, 0x199f80, 0x1b7460, 0x1b75b0, 0x1b7940, 0x1b7bb0,
+        0x1b8d80, 0x1b9b90, 0x1baee0, 0x1c3660, 0x1c3700, 0x1c3a10,
+        0x1c3cd0, 0x1c3d20, 0x1c3ff0, 0x1c5430, 0x1c9d20, 0x289b40,
+        0x80075000,
+    ])
+    blocks = {}
+
+    def word(pc):
+        if 0x80075000 <= pc < 0x80075330:
+            pc = 0x3e7468 + pc - 0x80075000
+        return struct.unpack_from('<I', elf, offset + pc - base)[0]
+
+    # The constructor iterator at 0x100890 calls the entries in this ELF range.
+    pending.extend(word(slot) for slot in range(0x471100, 0x471284, 4))
+    # Indexed JR at 0x121160 checks the index against 0x79.
+    pending.extend(word(0x44df30 + 4 * i) for i in range(0x79))
+
+    # Address-taken functions often start with an aligned stack frame. Include
+    # those entries even when the caller constructs its pointer at runtime.
+    # Guest registration routines also materialize callback pointers via LUI
+    # and ADDIU/ORI. These are candidate roots; runtime dispatch selects them.
+    upper = {}
+    for addr in range(base, 0x471100, 4):
+        instruction = word(addr)
+        op, rs, rt = instruction >> 26, instruction >> 21 & 31, instruction >> 16 & 31
+        if op == 15:
+            upper[rt] = (addr, (instruction & 0xffff) << 16)
+        elif op in (9, 13) and rs in upper:
+            at, high = upper[rs]
+            imm = instruction & 0xffff
+            target = high + (imm - 65536 if op == 9 and imm >= 32768 else imm)
+            if addr - at <= 128 and base <= target < 0x471100 and target % 16 == 0:
+                pending.append(target)
+        leaf = addr % 16 == 0 and (instruction == 0x03e00008 or word(addr + 4) == 0x03e00008
+                                     or instruction >> 26 == 2 or word(addr + 4) >> 26 == 2)
+        if instruction & 0xffff8000 == 0x27bd8000 or leaf:
+            pending.append(addr)
+
+    # Switch tables also point to instructions inside functions. A sequence of
+    # neighboring text addresses is a candidate table, even at four-byte alignment.
+    table = []
+    for slot in range(0x3e0000, 0x486400, 4):
+        target = word(slot)
+        if base <= target < 0x471100 and target % 4 == 0:
+            table.append(target)
+        else:
+            if len(table) >= 3:
+                pending.extend(table)
+            table.clear()
+    if len(table) >= 3:
+        pending.extend(table)
+
+    # Some indirect methods are leaves and have no stack frame.
+    for slot in range(0x471284, 0x486400, 4):
+        target = word(slot)
+        if base <= target < 0x471100 and target % 16 == 0:
+            pending.append(target)
+
+    def delay_slot(pc):
+        instruction = word(pc)
+        if instruction >> 26 == 0 and instruction & 63 == 13:
+            # A compiler divide guard executes BREAK only if the divisor is zero.
+            return f'*unknown_pc = 0x{pc:x}; return 0x{pc:x};'
+        if instruction == 12:
+            raise ValueError("Syscall in delay slot requires scheduler transfer")
+        return statement(instruction, pc)
+
+    def destination(pc):
+        pending.append(pc)
+        return f'0x{pc:x}u'
+
+    while pending:
+        start = pending.popleft()
+        if start in blocks or not (base <= start < 0x471100 or 0x80075000 <= start < 0x80075330):
+            continue
+        lines = blocks[start] = []
+        pc = start
+        while True:
+            w = word(pc)
+            op, rs, rt, fn = w >> 26, w >> 21 & 31, w >> 16 & 31, w & 63
+            try:
+                if w == 0x42000018:
+                    lines.append('return guest_eret();')
+                    break
+                if w == 12:
+                    lines.append(f'*syscall_pc = 0x{pc:x}; return {destination(pc + 4)};')
+                    break
+                if op in (2, 3) or (op == 0 and fn in (8, 9)):
+                    indirect = op == 0
+                    delay = delay_slot(pc + 4)
+                    target = f'(uint32_t)r[{rs}].low' if indirect else destination((w & 0x3ffffff) << 2)
+                    lines.append(f'unsigned target = {target};')
+                    if op == 3 or (indirect and fn == 9):
+                        rd = (w >> 11 & 31) if indirect else 31
+                        lines.append(f'r[{rd}].low = {destination(pc + 8)};')
+                    lines.extend([delay, 'return target;'])
+                    break
+                cop1_branch = op == 17 and rs == 8 and rt < 4
+                if cop1_branch or op in (4, 5, 6, 7, 20, 21, 22, 23) or (op == 1 and rt in (0, 1, 2, 3)):
+                    disp = struct.unpack('<h', struct.pack('<H', w & 65535))[0]
+                    if cop1_branch:
+                        cond = '(fcr_written & (1u << 23)) ' + ('!= 0' if rt & 1 else '== 0')
+                    elif op in (4, 5, 20, 21):
+                        cmp = '==' if op in (4, 20) else '!='
+                        cond = f'r[{rs}].low {cmp} r[{rt}].low'
+                    else:
+                        cmp = {6: '<=', 7: '>', 22: '<=', 23: '>'}.get(op, '<' if rt in (0, 2) else '>=')
+                        cond = f'(int64_t)r[{rs}].low {cmp} 0'
+                    delay = delay_slot(pc + 4)
+                    lines.append(f'int taken = {cond};')
+                    if op in (20, 21, 22, 23) or ((op == 1 or cop1_branch) and rt in (2, 3)):
+                        delay = 'if (taken) { ' + delay + ' }'
+                    lines.extend([delay, f'return taken ? {destination(pc+4+4*disp)} : {destination(pc+8)};'])
+                    break
+                lines.append(statement(w, pc))
+            except ValueError:
+                lines.append(f'*unknown_pc = 0x{pc:x}; return 0x{pc:x};')
+                break
+            pc += 4
+            if pc - start >= 256:
+                lines.append(f'return {destination(pc)};')
+                break
+    # Small source files keep the C compiler's peak memory bounded. Unchanged
+    # partitions retain their timestamps so Ninja can reuse their objects.
+    def write(path, data):
+        if not path.exists() or path.read_text() != data:
+            path.write_text(data)
+
+    groups = {}
+    for pc, lines in sorted(blocks.items()):
+        groups.setdefault(pc >> 14, []).extend([f'case 0x{pc:x}: {{', *lines, '}'])
+    output = build / 'dispatch'
+    output.mkdir(exist_ok=True)
+    dispatch = []
+    for page, lines in groups.items():
+        name = f'run_page_{page:x}'
+        signature = f'unsigned {name}(unsigned pc, unsigned *syscall_pc, unsigned *unknown_pc)'
+        write(output / f'{name}.c', '\n'.join(['#include "dispatch_state.h"', signature + ' {',
+              'switch (pc) {', *lines, 'default: *unknown_pc = pc; return pc;', '}', '}', '']))
+        dispatch.append(f'case {page}: {{ extern {signature}; return {name}(pc, syscall_pc, unknown_pc); }}')
+    write(build/'dispatch.inc', '\n'.join(dispatch) + '\n')
+    write(build/'dispatch_addresses.inc', ''.join(f'0x{pc:x},\n' for pc in sorted(blocks)))
+    write(build/'dispatch_sources.cmake', 'set(gradius_pages\n' +
+          ''.join(f'  "${{root}}/build/dispatch/run_page_{page:x}.c"\n' for page in groups) + ')\n')

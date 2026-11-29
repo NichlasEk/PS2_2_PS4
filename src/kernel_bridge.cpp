@@ -1,11 +1,88 @@
 #include "ps2_runtime.h"
+#include "ps2_iop_transport.h"
+#include "ps2_runtime_macros.h"
 #include "runtime/ee_scheduler.h"
+#include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <fstream>
+#include <deque>
+#include <map>
 #include <stdexcept>
 
 static PS2Runtime& kernel() {
     static PS2Runtime runtime;
     return runtime;
+}
+
+extern "C" unsigned char *allocate_guest_memory() {
+    auto& mem = kernel().memory();
+    return mem.initialize() && kernel().syncCoreSubsystems() ? mem.getRDRAM() : nullptr;
+}
+extern "C" float guest_fadd(float a, float b) { return FPU_ADD_S(a, b); }
+extern "C" float guest_fsub(float a, float b) { return FPU_SUB_S(a, b); }
+extern "C" float guest_fmul(float a, float b) { return FPU_MUL_S(a, b); }
+extern "C" float guest_fdiv(float a, float b) { return FPU_DIV_S(a, b); }
+extern "C" float guest_fsqrt(float a) { return FPU_SQRT_S(a); }
+extern "C" int32_t guest_cvt_word(float value) {
+    if (value >= 2147483648.0f) return INT32_MAX;
+    if (value <= -2147483648.0f) return INT32_MIN;
+    if (!std::isfinite(value)) return std::signbit(value) ? INT32_MIN : INT32_MAX;
+    return static_cast<int32_t>(value);
+}
+static R5900Context& guest_context() {
+    auto *ctx = kernel().eeScheduler().currentContext();
+    return ctx ? *ctx : kernel().cpu();
+}
+extern "C" unsigned read_fbrst() { return guest_context().vu0_fbrst; }
+extern "C" void write_fbrst(unsigned value) {
+    if (value & 0x200) kernel().vu1().reset();
+    if (value & 2) kernel().vu0().reset();
+    guest_context().vu0_fbrst = value & 0xc0c;
+}
+extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
+    kernel().memory().write128(addr, _mm_set_epi64x(high, low));
+}
+extern "C" uint64_t read_device(unsigned addr, unsigned width) {
+    auto& mem = kernel().memory();
+    switch (width) {
+        case 1: return mem.read8(addr);
+        case 2: return mem.read16(addr);
+        case 4: return mem.read32(addr);
+        case 8: return mem.read64(addr);
+        default: throw std::runtime_error("Invalid device read width");
+    }
+}
+extern "C" void write_device(unsigned addr, unsigned width, uint64_t value) {
+    auto& mem = kernel().memory();
+    if (addr == 0x12001000u && (width == 4 || width == 8)) {
+        constexpr uint64_t w1c = 0x1full;
+        constexpr uint64_t ro = 0x2000ull;
+        auto& csr = mem.gs().csr;
+        uint64_t expected = csr.load(std::memory_order_acquire);
+        uint64_t desired;
+        do {
+            const uint64_t preserved = expected & (w1c | ro);
+            if (width == 4) {
+                desired = (expected & 0xffffffff00000000ull) | preserved |
+                          (value & ~(w1c | ro) & 0xffffffffull);
+            } else {
+                desired = preserved | (value & ~(w1c | ro));
+            }
+            desired &= ~(value & w1c);
+        } while (!csr.compare_exchange_weak(expected, desired, std::memory_order_acq_rel));
+        return;
+    }
+    switch (width) {
+        case 1: mem.write8(addr, value); break;
+        case 2: mem.write16(addr, value); break;
+        case 4:
+            mem.write32(addr, value);
+            kernel().drainCompletedDmacHandlers(mem.getRDRAM());
+            break;
+        case 8: mem.write64(addr, value); break;
+        default: throw std::runtime_error("Invalid device write width");
+    }
 }
 
 extern "C" void init_kernel_memory(unsigned char *memory) {
@@ -19,6 +96,11 @@ extern "C" unsigned registered_handler(unsigned number) {
     return address;
 }
 
+// The title manages its own allocations between SetupHeap and EndOfHeap.
+static constexpr uint32_t main_stack_base = 0x01f00000;
+static constexpr uint32_t callback_stack_floor = main_stack_base - 0x40000;
+static uint32_t callback_stack_cursor = main_stack_base;
+
 extern "C" void runtime_syscall(unsigned pc, void *registers, unsigned char *memory) {
     auto& runtime = kernel();
     auto& cpu = runtime.cpu();
@@ -26,9 +108,11 @@ extern "C" void runtime_syscall(unsigned pc, void *registers, unsigned char *mem
     std::memcpy(cpu.r, registers, sizeof(cpu.r));
     cpu.pc = pc;
     runtime.handleSyscall(memory, &cpu);
-    if (getRegU32(&cpu, 3) == 0x3d &&
-        (runtime.guestHeapBase() != 0x004bf780 || runtime.guestHeapLimit() != 0x01f00000))
-        throw std::runtime_error("Unexpected configured guest heap");
+    if (getRegU32(&cpu, 3) == 0x3d) {
+        if (runtime.guestHeapBase() != 0x004bf780 || runtime.guestHeapLimit() != main_stack_base)
+            throw std::runtime_error("Unexpected configured guest heap");
+        runtime.configureGuestHeap(runtime.guestHeapBase(), callback_stack_floor);
+    }
     std::memcpy(registers, cpu.r, sizeof(cpu.r));
 }
 
@@ -41,9 +125,20 @@ extern "C" void set_timer_compare_for_test() {
 }
 
 
-extern "C" unsigned guest_irq_status() { return kernel().cpu().cop0_status; }
+extern "C" unsigned guest_irq_status() { return guest_context().cop0_status; }
+extern "C" void guest_write_cop0(unsigned reg, uint32_t value) {
+    auto& ctx = guest_context();
+    if (reg == 12) ctx.cop0_status = value;
+    else if (reg == 30) ctx.cop0_errorepc = value;
+}
+extern "C" unsigned guest_eret() {
+    auto& ctx = guest_context();
+    const bool error_level = (ctx.cop0_status & 4) != 0;
+    ctx.cop0_status &= ~(error_level ? 4u : 2u);
+    return error_level ? ctx.cop0_errorepc : ctx.cop0_epc;
+}
 extern "C" void guest_set_eie(int enabled) {
-    auto& status = kernel().cpu().cop0_status;
+    auto& status = guest_context().cop0_status;
     status = (status & ~0x10000u) | (enabled ? 0x10000u : 0u);
 }
 extern "C" unsigned timer2_read(unsigned addr) { return kernel().memory().read32(addr); }
@@ -54,7 +149,12 @@ extern "C" unsigned resume_guest_main(void *regs);
 static bool returned_irq, resumed_main;
 static decltype(R5900Context::r) interrupted_regs;
 static uint32_t callback_stack_top;
-static void timer_callback(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
+static void run_block(uint8_t *, R5900Context *, PS2Runtime *);
+static void timer_callback(uint8_t *memory, R5900Context *ctx, PS2Runtime *runtime) {
+    if (returned_irq) {
+        run_block(memory, ctx, runtime);
+        return;
+    }
     if (ctx->pc != 0x10ac40 || getRegU32(ctx, 4) != 11 ||
         !callback_stack_top || getRegU32(ctx, 29) != callback_stack_top ||
         !(runtime->memory().read32(0x10001010) & 0x400))
@@ -64,6 +164,456 @@ static void timer_callback(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         throw std::runtime_error("IRQ handler did not return with restored stack");
     returned_irq = true;
 }
+extern "C" unsigned execute_guest_block(unsigned, void *, float *, float *, uint32_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, void *, void *, float *, unsigned *, unsigned *);
+extern "C" unsigned char *guest_ram();
+static unsigned blocks_executed;
+static constexpr unsigned block_limit = 30000000;
+static bool worker_ran, worker_waited, sif_dma_called, cd_initialized, reset_requested;
+static FILE *disc_image;
+static unsigned disc_stride, disc_offset;
+static bool read_disc_sector(unsigned sector, unsigned char *out) {
+    return disc_image && fseeko(disc_image, (off_t)sector * disc_stride + disc_offset, SEEK_SET) == 0 &&
+           fread(out, 1, 2048, disc_image) == 2048;
+}
+extern "C" int mount_guest_disc(const char *path) {
+    disc_image = fopen(path, "rb");
+    if (!disc_image) return 0;
+    unsigned char sector[2048];
+    for (unsigned stride : {2048u, 2352u}) {
+        disc_stride = stride;
+        disc_offset = stride == 2352 ? 24 : 0;
+        if (read_disc_sector(16, sector) && !memcmp(sector, "\1CD001\1", 7)) return 1;
+    }
+    return 0;
+}
+static uint32_t little_word(const uint8_t *data) {
+    uint32_t result;
+    std::memcpy(&result, data, sizeof(result));
+    return result;
+}
+struct DiscExtent { uint32_t sector, size; };
+static std::vector<uint8_t> read_extent(DiscExtent extent) {
+    if (extent.size > 32u << 20) throw std::runtime_error("Oversized disc extent");
+    std::vector<uint8_t> data(extent.size);
+    for (size_t pos = 0; pos < data.size(); pos += 2048) {
+        uint8_t sector[2048];
+        if (!read_disc_sector(extent.sector++, sector)) throw std::runtime_error("Truncated disc extent");
+        std::memcpy(data.data() + pos, sector, std::min(sizeof(sector), data.size() - pos));
+    }
+    return data;
+}
+static DiscExtent find_entry(DiscExtent dir, std::string_view name) {
+    auto data = read_extent(dir);
+    for (size_t pos = 0; pos < data.size();) {
+        const auto *record = data.data() + pos;
+        const unsigned len = record[0];
+        if (!len) { pos += 2048 - pos % 2048; continue; }
+        if (len > data.size() - pos || len < 34 || record[32] > len - 33)
+            throw std::runtime_error("Invalid ISO directory");
+        if (name == std::string_view(reinterpret_cast<const char *>(record + 33), record[32]))
+            return {little_word(record + 2), little_word(record + 10)};
+        pos += len;
+    }
+    throw std::runtime_error("Missing IOP reboot path");
+}
+// Verify the pinned startup's first asset in the EE buffers before waking its reader.
+static std::vector<uint8_t> expected_font;
+static size_t font_offset;
+static uint32_t font_destination, font_count;
+// sceCdSearchFile and sceCdRead must agree on physical disc sector numbers.
+bool gradius_disc_lookup(std::string_view path, uint8_t (&record)[32]) {
+    if (path.starts_with("cdrom0:")) path.remove_prefix(7);
+    if (path.starts_with("cdrom:")) path.remove_prefix(6);
+    try {
+        auto pvd = read_extent({16, 2048});
+        DiscExtent entry{little_word(pvd.data() + 158), little_word(pvd.data() + 166)};
+        std::string_view leaf;
+        while (!path.empty()) {
+            auto start = path.find_first_not_of("/\\");
+            if (start == path.npos) break;
+            path.remove_prefix(start);
+            auto end = path.find_first_of("/\\");
+            leaf = path.substr(0, end);
+            entry = find_entry(entry, leaf);
+            path.remove_prefix(end == path.npos ? path.size() : end);
+        }
+        if (leaf.empty()) return false;
+        if (leaf == "FONT16.IGB;1" && expected_font.empty())
+            expected_font = read_extent(entry);
+        std::memcpy(record, &entry.sector, 4);
+        std::memcpy(record + 4, &entry.size, 4);
+        std::memcpy(record + 8, leaf.data(), std::min<size_t>(16, leaf.size()));
+        fprintf(stderr, "CD search %.*s lsn=%u size=%u\n", (int)leaf.size(), leaf.data(), entry.sector, entry.size);
+        return true;
+    } catch (const std::runtime_error&) {
+        return false;
+    }
+}
+bool gradius_disc_read(uint32_t lsn, uint32_t count, uint8_t *data) {
+    for (uint32_t i = 0; i < count; ++i)
+        if (!read_disc_sector(lsn + i, data + size_t(i) * 2048)) return false;
+    fprintf(stderr, "CD read lsn=%u sectors=%u\n", lsn, count);
+    return true;
+}
+// LOADFILE search uses the IRX internal name from PT_SCE_IOPMOD.
+static std::map<std::string, int32_t, std::less<>> iop_module_ids;
+static void remember_module(const uint8_t *image, size_t size, int32_t id) {
+    if (id <= 0 || size < 52 || std::memcmp(image, "\x7f" "ELF", 4)) return;
+    uint32_t pos = little_word(image + 28);
+    const unsigned stride = image[42] | (image[43] << 8);
+    const unsigned count = image[44] | (image[45] << 8);
+    if (stride < 32 || pos > size || count > (size - pos) / stride) return;
+    for (unsigned i = 0; i < count; ++i, pos += stride) {
+        const auto *ph = image + pos;
+        if (little_word(ph) != 0x70000080) continue;
+        const auto offset = little_word(ph + 4), length = little_word(ph + 16);
+        if (offset > size || length > size - offset || length <= 26) continue;
+        const char *name = reinterpret_cast<const char *>(image + offset + 26);
+        const auto bytes = strnlen(name, length - 26);
+        if (bytes && bytes < length - 26) iop_module_ids.emplace(std::string(name, bytes), id);
+    }
+}
+static bool iop_booted, post_boot_cd_call, game_file_service;
+static void boot_iop(PS2Runtime& runtime) {
+    auto pvd = read_extent({16, 2048});
+    DiscExtent root{little_word(pvd.data() + 158), little_word(pvd.data() + 166)};
+    auto image = read_extent(find_entry(find_entry(root, "MODULES"), "IOPRP280.IMG;1"));
+    if (image.size() < 32 || memcmp(image.data() + 16, "ROMDIR", 6))
+        throw std::runtime_error("Missing ROMDIR");
+    const auto table_size = little_word(image.data() + 28);
+    if (table_size > image.size() || table_size % 16) throw std::runtime_error("Invalid ROMDIR");
+    PS2IopTransport::reset(&runtime);
+    iop_module_ids.clear();
+    size_t offset = 0;
+    for (unsigned i = 0; i < table_size; i += 16) {
+        const auto *ent = image.data() + i;
+        if (!ent[0]) break;
+        const std::string_view name(reinterpret_cast<const char *>(ent), strnlen(reinterpret_cast<const char *>(ent), 10));
+        const auto size = little_word(ent + 12);
+        if (offset > image.size() || size > image.size() - offset)
+            throw std::runtime_error("Truncated IOP module");
+        if (name == "EESYNC" || name == "LOADFILE" || name == "CDVDFSV" || name == "FILEIO") {
+            auto stage = runtime.allocateIopMemory(size);
+            if (!stage || !runtime.writeIopMemory(stage, image.data() + offset, size))
+                throw std::runtime_error("Cannot stage IOP module");
+            auto result = runtime.loadIopModuleBuffer(stage);
+            runtime.freeIopMemory(stage);
+            fprintf(stderr, "IOP %.*s module=%d start=%d\n", (int)name.size(), name.data(), result.moduleId, result.startResult);
+            remember_module(image.data() + offset, size, result.moduleId);
+            if (name == "EESYNC") iop_booted = result.moduleId > 0 && result.startResult == 0;
+        }
+        offset += (size + 15u) & ~15u;
+    }
+}
+static uint32_t receive;
+static bool sif_inbox_armed;
+static std::deque<std::vector<uint8_t>> incoming_sif;
+static void deliver_iop_command(PS2Runtime& runtime) {
+    if (incoming_sif.empty() || !sif_inbox_armed || !receive || guest_ram()[receive]) return;
+    sif_inbox_armed = false;
+    const auto& packet = incoming_sif.front();
+    std::memcpy(guest_ram() + receive, packet.data(), packet.size());
+    incoming_sif.pop_front();
+    fprintf(stderr, "SIF inbox delivered at %08x\n", receive);
+    runtime.eeScheduler().dispatchIrq(true, 5);
+}
+extern "C" bool __real__ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm(
+    uint8_t *, PS2Runtime *, uint32_t, const void *, size_t);
+extern "C" bool __wrap__ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm(
+    uint8_t *ram, PS2Runtime *runtime, uint32_t id, const void *data, size_t size) {
+    if ((id & 0x80000000u) || !receive || !data || size < 16 || size > 112 ||
+        receive > (32u << 20) - 112)
+        return __real__ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm(ram, runtime, id, data, size);
+    const auto *bytes = static_cast<const uint8_t *>(data);
+    fprintf(stderr, "IOP sends SIF command %08x bytes=%zu\n", id, size);
+    incoming_sif.emplace_back(bytes, bytes + size);
+    deliver_iop_command(*runtime);
+    return true;
+}
+// Respond to the two INIT_CMD packets transferred to IOP RAM. The kernel
+// queues DMA cause 5 on successful transfer; the EE ISR consumes the reply.
+static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t first, unsigned count) {
+    const uint32_t list = first + (count - 1) * 16;
+
+    auto& mem = runtime.memory();
+    const auto size = mem.read32(list + 8);
+    static uint32_t cd_server, cd_buffer;
+    if (size == 104) {
+        uint32_t reset[26]{};
+        if (runtime.readIopMemory(mem.read32(list + 4), reset, size) &&
+            reset[2] == 0x80000003 && reset[4] <= 80) {
+            constexpr char request[] = "rom0:UDNL cdrom0:\\MODULES\\IOPRP280.IMG;1";
+            reset_requested = reset[4] == sizeof(request) - 1 &&
+                              !std::memcmp(reset + 6, request, sizeof(request) - 1);
+            fprintf(stderr, "SIF RESET arg=%.*s flags=%08x\n", (int)reset[4],
+                    reinterpret_cast<const char*>(reset + 6), reset[5]);
+            if (!reset_requested) throw std::runtime_error("Unexpected IOP reboot command");
+            incoming_sif.clear();
+            sif_inbox_armed = false;
+            receive = cd_server = cd_buffer = 0;
+            iop_booted = false;
+            boot_iop(runtime);
+            if (!iop_booted) throw std::runtime_error("IOP synchronization module failed");
+            return;
+        }
+    }
+    if (size < 16 || size > 64) return;
+    uint32_t packet[16]{};
+    if (!runtime.readIopMemory(mem.read32(list + 4), packet, size) ||
+        (packet[0] & 255) != size) return;
+    const uint32_t cid = packet[2];
+    if (cid == 0x80000002 && size == 20 && packet[3] == 0) {
+        if (packet[4] > (32u << 20) - 112) throw std::runtime_error("Invalid EE SIF inbox");
+        receive = packet[4];
+        sif_inbox_armed = true;
+        return;
+    }
+    if (!receive || receive > (32u << 20) - 64) return;
+    if (cid == 0x80000002 && size == 16 && packet[3] == 1) {
+        const uint32_t reply[] = {24, 0, 0x80000001, 0, 0, 1};
+        std::memcpy(guest_ram() + receive, reply, sizeof(reply));
+        fprintf(stderr, "SIF INIT_CMD delivered SET_SREG(0,1) at %08x\n", receive);
+    } else if (cid == 0x80000009 && size >= 36) {
+        uint32_t server = 0, buffer = 0;
+        if (packet[8] == 0x80000592 && disc_image) {
+            if (!cd_server) {
+                cd_server = runtime.allocateIopMemory(64);
+                cd_buffer = runtime.allocateIopMemory(4096, 64);
+                if (!cd_server || !cd_buffer) throw std::runtime_error("Cannot allocate CDVD init endpoint");
+            }
+            server = cd_server;
+            buffer = cd_buffer;
+        } else if (PS2IopTransport::canBindRpc(&runtime, packet[8])) {
+            server = runtime.allocateIopMemory(64);
+            buffer = runtime.allocateIopMemory(4096, 64);
+            if (!server || !buffer) throw std::runtime_error("Cannot allocate IOP server buffers");
+            runtime.writeIopMemory(server, &packet[8], sizeof(uint32_t));
+        }
+        const uint32_t reply[] = {48, 0, 0x80000008, packet[3], packet[4], packet[5], packet[6],
+                                  packet[7], cid, server, buffer, 0};
+        std::memcpy(guest_ram() + receive, reply, sizeof(reply));
+        fprintf(stderr, "SIF BIND sid=%08x server=%08x\n", packet[8], server);
+    } else if (cid == 0x8000000a && size >= 56 && cd_server && packet[13] == cd_server &&
+               packet[8] == 0 && packet[9] == 4 && packet[11] == 16) {
+        uint32_t mode;
+        const uint32_t dest = packet[10] & 0x1fffffffu;
+        if (dest > (32u << 20) - 16 || !runtime.readIopMemory(cd_buffer, &mode, 4))
+            throw std::runtime_error("Invalid CDVD init transfer");
+        const uint32_t init[] = {1, 0x0205, 0x0205, 0};
+        std::memcpy(guest_ram() + dest, init, sizeof(init));
+        const uint32_t reply[] = {48, 0, 0x80000008, packet[3], packet[4], packet[5], packet[6],
+                                  packet[7], cid, 0, 0, 0};
+        std::memcpy(guest_ram() + receive, reply, sizeof(reply));
+        cd_initialized = true;
+        fprintf(stderr, "CDVD init mode=%u delivered to %08x\n", mode, dest);
+    } else if (cid == 0x8000000a && size == 64 && packet[13]) {
+        ps2x::iop::RpcRequest request{};
+        if (!runtime.readIopMemory(packet[13], &request.sid, 4) ||
+            !PS2IopTransport::canBindRpc(&runtime, request.sid))
+            throw std::runtime_error("Unbound RPC server");
+        request.clientAddress = packet[7];
+        request.serverAddress = packet[13];
+        request.function = packet[8];
+        if (packet[9]) {
+            if (count != 2 || mem.read32(first + 8) < packet[9])
+                throw std::runtime_error("Missing RPC payload transfer");
+            request.send = {mem.read32(first), packet[9]};
+        }
+        request.receive = {packet[10], packet[11]};
+        ps2x::iop::RpcResult result{};
+        if (request.sid == 0x12114 && request.function == 6 && font_offset < expected_font.size()) {
+            if (request.send.size != 32) throw std::runtime_error("Unexpected font read request");
+            font_destination = mem.read32(request.send.address + 4);
+            font_count = mem.read32(request.send.address + 8);
+            if (font_count > expected_font.size() - font_offset ||
+                font_destination > (32u << 20) - font_count)
+                throw std::runtime_error("Font read exceeds guest buffers");
+        }
+        if (request.sid == 0x80000006 && request.function == 0) {
+            // The pinned IOP lacks modload:7/15. Serve its LOADFILE request
+            // from the mounted ISO and execute the requested IRX entry point.
+            const auto src = request.send.address & 0x1fffffffu;
+            const auto dst = request.receive.address & 0x1fffffffu;
+            if (request.send.size != 512 || request.receive.size != 8 ||
+                src > (32u << 20) - 512 || dst > (32u << 20) - 8)
+                throw std::runtime_error("Invalid LOADFILE buffers");
+            const auto *arg = guest_ram() + src;
+            const auto arg_size = little_word(arg);
+            const char *path = reinterpret_cast<const char *>(arg + 8);
+            const std::string_view full(path, strnlen(path, 252));
+            constexpr std::string_view prefix = "cdrom0:\\MODULES\\";
+            if (!full.starts_with(prefix) || arg_size > 252)
+                throw std::runtime_error("Unexpected LOADFILE module path or arguments");
+            auto pvd = read_extent({16, 2048});
+            DiscExtent root{little_word(pvd.data() + 158), little_word(pvd.data() + 166)};
+            auto image = read_extent(find_entry(find_entry(root, "MODULES"), full.substr(prefix.size())));
+            auto stage = runtime.allocateIopMemory(image.size());
+            if (!stage || !runtime.writeIopMemory(stage, image.data(), image.size()))
+                throw std::runtime_error("Cannot stage requested IRX");
+            auto module = runtime.loadIopModuleBuffer(stage, arg + 260, arg_size);
+            runtime.freeIopMemory(stage);
+            remember_module(image.data(), image.size(), module.moduleId);
+            const int32_t reply[] = {module.moduleId, module.startResult};
+            std::memcpy(guest_ram() + dst, reply, sizeof(reply));
+            fprintf(stderr, "LOADFILE %.*s id=%d start=%d\n", (int)full.size(), path,
+                    module.moduleId, module.startResult);
+            result.handled = true;
+        } else if (request.sid == 0x80000006 && request.function == 9) {
+            const auto src = request.send.address & 0x1fffffffu;
+            const auto dst = request.receive.address & 0x1fffffffu;
+            if (request.send.size != 512 || request.receive.size != 4 ||
+                src > (32u << 20) - 512 || dst > (32u << 20) - 4)
+                throw std::runtime_error("Invalid module search buffers");
+            const char *name = reinterpret_cast<const char *>(guest_ram() + src + 8);
+            const auto length = strnlen(name, 252);
+            if (length == 252) throw std::runtime_error("Unterminated module name");
+            const auto found = iop_module_ids.find(std::string_view(name, length));
+            const int32_t id = found == iop_module_ids.end() ? -202 : found->second;
+            std::memcpy(guest_ram() + dst, &id, sizeof(id));
+            fprintf(stderr, "IOP module search %s -> %d\n", name, id);
+            result.handled = true;
+        } else {
+            result = PS2IopTransport::handleRpc(&runtime, guest_ram(), ctx, request);
+        }
+        fprintf(stderr, "IOP RPC sid=%08x function=%x recv=%u handled=%d result=%x\n",
+                request.sid, request.function, packet[11], result.handled,
+                packet[11] >= 4 ? mem.read32(packet[10]) : 0);
+        if (!result.handled) throw std::runtime_error("Unimplemented IOP RPC");
+        if (iop_booted && request.sid == 0x80000593 && request.function == 0x22 &&
+            request.receive.size == 4 && mem.read32(request.receive.address) == 1)
+            post_boot_cd_call = true;
+        if (iop_booted && request.sid == 0x12114 && request.function == 0x13) game_file_service = true;
+        const uint32_t reply[] = {48, 0, 0x80000008, packet[3], packet[4], packet[5], packet[6],
+                                  packet[7], cid, 0, 0, 0};
+        std::memcpy(guest_ram() + receive, reply, sizeof(reply));
+    } else {
+        fprintf(stderr, "SIF pending cmd=%08x size=%u\n", cid, size);
+        runtime.eeScheduler().requestStop();
+    }
+}
+static void capture_display(GS& gs) {
+    const char *path = std::getenv("GRADIUS_FRAME_PPM");
+    if (!path || !*path) return;
+    gs.latchHostPresentationFrame();
+    std::vector<uint8_t> rgba;
+    uint32_t width = 0, height = 0;
+    if (!gs.copyLatchedHostPresentationFrame(rgba, width, height) ||
+        !width || !height || rgba.size() != uint64_t(width) * height * 4) {
+        fprintf(stderr, "GS has no display image at this stop\n");
+        return;
+    }
+    std::ofstream output(path, std::ios::binary);
+    output << "P6\n" << width << ' ' << height << "\n255\n";
+    size_t changed = 0;
+    for (size_t i = 0; i < rgba.size(); i += 4) {
+        if (std::memcmp(rgba.data(), rgba.data() + i, 3)) ++changed;
+        output.write(reinterpret_cast<const char *>(rgba.data() + i), 3);
+    }
+    output.close();
+    if (!output) throw std::runtime_error("Could not save GS display image");
+    fprintf(stderr, "GS display %ux%u pixels differing from first=%zu\n", width, height, changed);
+}
+static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
+    const auto pc = ctx->pc;
+    unsigned syscall_pc = 0, unknown = 0;
+    if (pc == 0x101a60) worker_ran = runtime->eeScheduler().currentThreadId() == 2;
+    ctx->pc = execute_guest_block(pc, ctx->r, ctx->f, &ctx->f_acc, &ctx->fcr31, &ctx->hi, &ctx->lo, &ctx->hi1, &ctx->lo1, &ctx->sa, ctx->vu0_vf, &ctx->vu0_acc, &ctx->vu0_q, &syscall_pc, &unknown);
+    ++blocks_executed;
+    static auto last_main = std::chrono::steady_clock::now();
+    static unsigned last_main_block;
+    if (runtime->eeScheduler().currentThreadId() == 1) last_main_block = blocks_executed;
+    bool inactive = false;
+    if ((blocks_executed & 255u) == 0) {
+        auto now = std::chrono::steady_clock::now();
+        if (blocks_executed - last_main_block < 256) last_main = now;
+        inactive = now - last_main >= std::chrono::seconds(5);
+    }
+    if (blocks_executed % 1000000 == 0)
+        fprintf(stderr, "EE progress blocks=%u pc=%08x ra=%08x\n",
+                blocks_executed, pc, getRegU32(ctx, 31));
+    if (syscall_pc) {
+        fprintf(stderr, "EE tid=%d syscall=%x at %08x\n", runtime->eeScheduler().currentThreadId(),
+                getRegU32(ctx, 3), syscall_pc);
+        const auto number = getRegU32(ctx, 3);
+        if (blocks_executed > 23000000 && number == 0x44 && runtime->eeScheduler().currentThreadId() == 1)
+            fprintf(stderr, "Main WaitSema id=%u caller=%08x\n", getRegU32(ctx,4),getRegU32(ctx,31));
+        if (syscall_pc == 0x101c20 && font_count) {
+            if (std::memcmp(guest_ram() + font_destination, expected_font.data() + font_offset, font_count))
+                throw std::runtime_error("FONT16.IGB transfer differs from disc");
+            font_offset += font_count;
+            font_count = 0;
+            if (font_offset == expected_font.size())
+                fprintf(stderr, "Verified all %zu bytes of FONT16.IGB in EE RAM\n", font_offset);
+        }
+        // The EE clears the byte count before copying the packet to its stack.
+        // Only SifSetDChain/iSifSetDChain rearms DMA for the next packet.
+        if (number == 0x78 || number == 0xffffff88u) sif_inbox_armed = true;
+        if (number == 0x44 && runtime->eeScheduler().currentThreadId() == 2) worker_waited = true;
+        if (number == 0x77 && runtime->eeScheduler().currentThreadId() == 1) sif_dma_called = true;
+        uint32_t handler;
+        if (runtime->findEeSyscallOverride(getRegU32(ctx, 3), handler)) {
+            if (handler != 0x1095f0 && handler != 0x80075000)
+                throw std::runtime_error("Untranslated guest syscall override");
+            if (handler == 0x80075000 && std::memcmp(guest_ram() + 0x75000, guest_ram() + 0x3e7468, 0x330))
+                throw std::runtime_error("Relocated syscall differs from translated image");
+            auto leaf = *ctx;
+            SET_GPR_U32(&leaf, 31, 0);
+            unsigned steps = 0;
+            while (handler) {
+                unsigned nested = 0, missing = 0;
+                handler = execute_guest_block(handler, leaf.r, leaf.f, &leaf.f_acc, &leaf.fcr31, &leaf.hi, &leaf.lo, &leaf.hi1, &leaf.lo1, &leaf.sa, leaf.vu0_vf, &leaf.vu0_acc, &leaf.vu0_q, &nested, &missing);
+                if (nested || missing || ++steps > 2048)
+                    throw std::runtime_error("Unexpected flow in guest syscall leaf");
+            }
+            ctx->r[2] = leaf.r[2];
+        } else {
+            const uint32_t list = getRegU32(ctx, 4);
+            if (number == 0x7c) {
+                // No DECI2 debugger is attached to the Linux runner. A
+                // successful send would require dispatching asynchronous events.
+                SET_GPR_S32(ctx, 2, -1);
+            } else {
+                runtime->handleSyscall(guest_ram(), ctx);
+            }
+            if (number == 0x7a && list == 4 && iop_booted)
+                SET_GPR_U32(ctx, 2, getRegU32(ctx, 2) | 0x40000u);
+            if (number == 0x77 && getRegU32(ctx, 2)) {
+                const auto count = getRegU32(ctx, 5);
+                if (count && count <= 32) handle_sif_command(*runtime, ctx, list, count);
+            }
+        }
+    }
+    deliver_iop_command(*runtime);
+    {
+        static uint64_t last_gs_vsync_tick = 0;
+        static uint64_t last_gs_irq_csr = 0;
+        const uint64_t vsync_tick = runtime->eeScheduler().currentVSyncTick();
+        if (vsync_tick != last_gs_vsync_tick) {
+            last_gs_vsync_tick = vsync_tick;
+            runtime->memory().gs().csr.fetch_or(0x8ull, std::memory_order_acq_rel);
+        }
+        const uint64_t csr = runtime->memory().gs().csr.load(std::memory_order_acquire);
+        const uint64_t imr = runtime->memory().gs().imr;
+        const uint64_t unmasked = csr & (((~imr) >> 8) & 0x1full);
+        if (unmasked & ~last_gs_irq_csr)
+            runtime->eeScheduler().dispatchIrq(false, 0u);
+        last_gs_irq_csr = unmasked;
+    }
+    if (inactive || unknown || (ctx->pc && !runtime->hasFunction(ctx->pc)) || blocks_executed >= block_limit) {
+        fprintf(stderr, "EE stopped tid=%d pc=%08x blocks=%u worker_ran=%d reason=%s\n",
+                runtime->eeScheduler().currentThreadId(), ctx->pc, blocks_executed, worker_ran,
+                inactive ? "main thread idle" : unknown ? "instruction" : blocks_executed >= block_limit ? "block budget" : "indirect target");
+        auto& mem = runtime->memory();
+        fprintf(stderr, "GS writes=%llu GIF copies=%llu DMA starts=%llu\n",
+                (unsigned long long)mem.gsWriteCount(), (unsigned long long)mem.gifCopyCount(),
+                (unsigned long long)mem.dmaStartCount());
+        fprintf(stderr, "GS packed packets=%llu image uploads=%llu\n",
+                (unsigned long long)runtime->gs().nativePackedGIFPacketCount(),
+                (unsigned long long)runtime->gs().nativeImageUploadCount());
+        capture_display(runtime->gs());
+        runtime->eeScheduler().requestStop();
+    }
+}
 static void resume_main(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     auto& scheduler = runtime->eeScheduler();
     if (!returned_irq || ctx->pc != 0x10a070 || scheduler.currentThreadId() != EeScheduler::kMainThreadId ||
@@ -72,7 +622,6 @@ static void resume_main(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         throw std::runtime_error("Interrupted main-thread state was not restored");
     ctx->pc = resume_guest_main(ctx->r);
     resumed_main = true;
-    scheduler.requestStop();
 }
 extern "C" unsigned long long deliver_timer2(void *regs) {
     auto& runtime = kernel();
@@ -80,6 +629,12 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
     if (!runtime.registerFunction(0x10ac40, timer_callback) ||
         !runtime.registerFunction(0x10a070, resume_main))
         throw std::runtime_error("Cannot bind timer probe functions");
+    static constexpr unsigned entries[] = {
+#include "dispatch_addresses.inc"
+    };
+    for (unsigned entry : entries)
+        if (entry < 0x02000000 && !runtime.hasFunction(entry) && !runtime.registerFunction(entry, run_block))
+            throw std::runtime_error("Cannot register translated block");
     std::memcpy(interrupted_regs, regs, sizeof(interrupted_regs));
     std::memcpy(scheduler.currentContext()->r, regs, sizeof(interrupted_regs));
     scheduler.currentContext()->pc = 0x10a070;
@@ -90,12 +645,15 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         throw std::runtime_error("Timer compare fired early");
     scheduler.accountCycles(1);
     scheduler.run();
-    if (!resumed_main) throw std::runtime_error("Main thread did not resume");
+    if (!resumed_main || !worker_ran || !worker_waited || !sif_dma_called || !cd_initialized || !reset_requested || !post_boot_cd_call || !game_file_service)
+        throw std::runtime_error("Missing worker, disc init or post-reboot RPC service");
+    if (expected_font.empty() || font_offset != expected_font.size())
+        throw std::runtime_error("Startup ended before verified font upload to EE RAM");
     return cycles;
 }
 
 // The game reserves the full top MiB for its main stack. Keep the upstream
-// allocation policy first, then use a guest-heap block owned by this one-run probe.
+// allocation policy first, then carve stacks from the area excluded from EndOfHeap.
 extern "C" uint32_t __real__ZN10PS2Runtime25reserveAsyncCallbackStackEjj(
     PS2Runtime *, uint32_t, uint32_t);
 extern "C" uint32_t __wrap__ZN10PS2Runtime25reserveAsyncCallbackStackEjj(
@@ -103,9 +661,9 @@ extern "C" uint32_t __wrap__ZN10PS2Runtime25reserveAsyncCallbackStackEjj(
     auto top = __real__ZN10PS2Runtime25reserveAsyncCallbackStackEjj(runtime, size, alignment);
     if (top) { callback_stack_top = top; return top; }
     if (size != 0x4000 || alignment != 16) return top;
-    const auto base = runtime->guestMalloc(size, alignment);
-    if (!base || base < runtime->guestHeapBase() ||
-        base + size > runtime->guestHeapLimit()) return 0;
-    callback_stack_top = base + size - 16;
+    if (runtime->guestHeapLimit() != callback_stack_floor ||
+        callback_stack_cursor - callback_stack_floor < size) return 0;
+    callback_stack_top = callback_stack_cursor - 16;
+    callback_stack_cursor -= size;
     return callback_stack_top;
 }

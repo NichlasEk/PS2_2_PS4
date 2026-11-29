@@ -60,3 +60,55 @@ The first delivery failed with “EE invocation stack space exhausted”. Gradiu
 Ran the Linux kernel probe with both Timer 3 starting conditions on the US disc. After 33,553,920 simulated EE cycles the translated IRQ 11 handler followed the empty-alarm path, cleared the compare latch, set the compare register to zero and returned with its entry stack pointer restored. After the scheduler removed the interrupt invocation, the main thread resumed at 0x0010a070. The probe compared all 128 bits of each of its 32 integer registers with the snapshot taken before delivery.
 
 The resumed guest executed its timer query at 0x0010a8e0, returned 1 and reached 0x0010a078. The next guest call targets 0x00101b38. This run fast-forwarded to the first interrupt and exercised an empty alarm list.
+
+## Startup worker creation on Linux
+
+Both Timer 3 cases reached the worker initializer at 0x00101b38. The translated guest created a semaphore and called CreateThread with entry 0x00101a60, stack base 0x00486850, stack size 1024 and initial priority zero. The pinned PS2Recomp scheduler accepts priorities starting at 1 and returned -403. The guest stored that result, called DeleteSema and returned -1 to 0x0010a080 with its stack restored. The caller continues directly to another initializer at 0x0010a170. The expected behavior of priority zero on the target PS2 kernel still needs a reference trace.
+
+## Reference boot and scheduled Linux startup
+
+PCSX2 2.8.2 booted SLUS-20712 (CRC E939D95E) from the same image with a US BIOS, in an isolated local profile. After ELF startup, PINE Read32 returned 2 at the guest worker-ID address 0x003e7398 and 2 at its semaphore address 0x00486c50. A control read of 0x00101b38 matched the ELF instruction 0x27bdff80. A reference screenshot showed the game's NOW LOADING text. This is a comparison image from PCSX2.
+
+The Linux build now accepts initial thread priority zero in a build-local copy of the pinned scheduler. The worker receives ID 2, enters 0x00101a60 and calls WaitSema. Main continues through the constructor iterator into DMA/SIF initialization. Reachable blocks and branch delay slots are translated ahead of time. The scheduler dispatches the translated blocks for both threads, with guest data and devices sharing the runtime's RDRAM. Both Timer 3 cases reached sceSifSetDma and stopped at the unhandled MULT at 0x0010336c after 1,362 dispatched blocks. No game image has yet been captured from this executable.
+
+## EE to IOP handshake and the first disc service
+
+The main thread executed MULT and submitted two INIT_CMD packets via SIF DMA. The first supplied the EE receive address 0x00487500. The second requested RPC initialization. The Linux IOP service returned SET_SREG(0,1) to that address. The game's translated DMA interrupt handler consumed the packet and the EE left its polling loop. The CDVD init service (SID 0x80000592) bound and answered mode 0 with a modeled module version. The guest received the result at 0x003e9cc0 and requested an IOP reboot with rom0:UDNL and cdrom0:\MODULES\IOPRP280.IMG;1. Both Timer 3 controls reached this request. The probe stops before performing the reboot.
+
+The raw disc reader independently located the requested image. Size is 269,889 bytes, SHA-256 is 58e8ddcf97b494600bac8df81397a0b51f6dea1eacfc242d56fe2cfdc8339916 and the ROMDIR name begins at offset 16. The next step is to process the image during the IOP reboot and resume EE startup when the IOP is ready.
+
+## Reading the reboot image and dispatching disc RPC on Linux
+
+During the EE reset request the bridge reads the mounted disc's ISO directory, resolves MODULES/IOPRP280.IMG;1, walks ROMDIR and stages CDVDFSV, LOADFILE and EESYNC from their aligned extents. The pinned IOP emulator called the three IRX entry points, reported module IDs 1, 2 and 3, and returned start status 0 for each. The probe models the SIF BOOTEND flag after EESYNC returns. Module startup still reports unhandled cdvdman:47 and ioman:4/5/8 imports.
+
+The EE left its reboot polling loop, initialized SIF again and bound SID 0x80000593. Function 0x22 ran via the runtime's IOP RPC bridge and returned 1 to the EE receive buffer in both timer configurations. The post-reboot RPC result is checked when the probe exits. No GS frame was verified in this test.
+
+## Complete direct branch discovery and the game's IOP file service
+
+The 12,000-block cutoff had discarded reachable return addresses, including 0x001c54ac. The generator now drains the direct branch worklist and compiles guest code in separate 16 KiB address ranges. Candidate indirect entries come from constructor and method pointers, switch tables, function prologues and callback addresses constructed with LUI. The Linux runner reports separate reasons for an unsupported instruction, a missing indirect target and expiration of the execution budget.
+
+After cache maintenance and the LOADFILE version query, the EE requested MODULES/LIBSD.IRX and MODULES/IGFILEIO.IRX. The pinned IOP reported missing modload imports and returned zero for both loads. The EE then retried binding SID 0x12114. The bridge now handles LOADFILE's module-load request by reading the named IRX from the mounted ISO and passing its argument bytes to the IOP loader. The two modules started with IDs 4 and 5 and start result 0. The EE then successfully bound SID 0x12114 and called function 0x13. This became a Linux probe assertion. The runner also reports an unavailable DECI2 debugger, allowing the guest to take its failed-send path. Graphics progress is measured separately with the runtime's GS, GIF and DMA counters.
+
+Both timer configurations passed the COP1 register moves and reached the same call after 10,159,011 translated blocks. Its delay slot at 0x001e3a64 converts the integer 10000 to a single-precision argument with CVT.S.W. At that stop the runtime had recorded zero GS writes, GIF copies and DMA starts. A trial host memmove binding changed execution and triggered an unaligned list traversal. The runner retains the game's translated copy routine.
+
+CVT.S.W carried the guest to 0x001fc064. COP1 comparisons now update bit 23 of the scheduled thread's FCR31 and BC1 branches use that bit. Both timer configurations then reached DIV1 at 0x00133954 after 11,053,094 blocks. Implementing the second integer divide bank exposed a read at 0x31348803 in the accelerated uncached RAM window. The probe now applies the runtime's 32 MiB RAM mirror mask on reads and writes throughout the uncached address range.
+
+With the RAM mirror wired, both runs configured the display through GsSetCrt (interlaced=1, videoMode=2, frameMode=0) and recorded one DMA start. Both stopped at 0x0010f950 after 11,185,317 blocks, with zero GS writes and zero GIF copies. At that PC the guest executes CFC2 on COP2 control register 28, sets bit 9 and writes it back with CTC2. This is the next vector-unit initialization step. The native runner has yet to produce a frame.
+
+## VU reset and the first GIF transfer on native Linux
+
+At 0x0010f950 the guest reads COP2 register 28, sets bit 9, and writes FBRST. The Linux bridge now performs the VU1 reset and retains its writable control bits. Guest SQ uses the runtime's 128-bit memory operation, allowing VIF1 FIFO writes to enter its packet decoder. Binding the runtime's graphics and vector subsystems immediately after allocating RDRAM also connects the GIF arbiter before startup. With those changes the Linux runner counted one DMA start and one GIF copy at block 17,113,566 (0x0012fdac). It had processed zero packed packets and zero native image uploads. The GS display readback measured 640 by 448 pixels, all the same colour. To inspect the current output, set GRADIUS_FRAME_PPM to a fresh local PPM path when invoking the executable.
+
+After translating floating-point arithmetic and CVT.W.S, both timer configurations reached the same retry loop in sceSdRemoteInit. The game polled sound service 0x80000701. A LOADFILE name search had returned 0 through an unimplemented modload import, so the game skipped loading SDRDRV. The Linux adapter now indexes the internal names in the IRX program headers of loaded modules, clears the index at IOP reboot and returns KE_UNKNOWN_MODULE (-202) for an absent name. The game recognized Sound_Device_Library, then requested SDRDRV and IGAUDIO2 from the disc, bound 0x80000701 and ran function 0 of service 0x73696964. This verifies audio initialization traffic. Audible output has not been measured.
+
+FILEIO from the IOP reboot image now registers its service. Later timer interrupts execute the recompiled game handler, including its COP0 Status/ErrorEPC writes and ERET. The game subsequently asked IGFILEIO to open DATA00/FONT16.IGB. The upstream CDVD lookup was searching a synthetic host directory. The probe now resolves that request on the mounted ISO and supplies sectors from the same disc to sceCdRead. The game obtained size 18,661 and the IOP read sector 55,461 in the ordinary and timer-compare runs. Reading one sector is insufficient to establish completion of the full font transfer.
+
+IGFILEIO sent two 64-byte user SIF commands (ID 4) after the first sector read. Routing them to the game's registered EE inbox and delivering DMAC interrupt 5 allowed the EE to issue RPC function 3 and resume its startup loop. The ordinary run reached its 30-million-block limit. The full file read and the first visible game frame remain open.
+
+## Font reads and interrupt stack ownership
+
+The first FONT16.IGB read requests only 48 bytes. The bytes matched the disc in the IOP driver's EE staging area, but its caller's buffer remained zero. The interrupt handler at 0x00103610 clears the packet length before copying the packet, then re-arms the DMA chain. Waiting for SifSetDChain/iSifSetDChain before presenting the next user packet preserved the first copy request. At wakeup five consecutive destination buffers matched the disc byte for byte (48, 633, 12, 14 and 958 bytes at offsets 0, 48, 681, 693 and 707).
+
+At the next fault, the game's table at 0x004c3258 held the SIF interrupt return PC 0x001036e8 in slot 0x11a (0x004c36c0). The callback stack fallback had drawn space from the host-side allocator within the range the game managed itself. The new fallback uses a 256 KiB region below the main stack, excluded from the limit reported by EndOfHeap. The entry-block write-boundary test still uses the marker; after it passes the kernel runner restores zero-filled RAM before loading the ELF.
+
+After separating the callback stacks, both timer runs passed the name lookup that had dereferenced the corrupted table slot. IGFILEIO served all 18,661 bytes of FONT16.IGB. The ordinary run compared each of the eleven returned buffers in EE RAM to the ISO at guest wakeup; the complete ordered sequence matched, including two four-byte values that also occur elsewhere in the file. Both runs then reached NEG.S at 0x0028ae4c after 17,281,272 blocks.
