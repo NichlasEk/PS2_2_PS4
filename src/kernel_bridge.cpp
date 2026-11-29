@@ -48,6 +48,15 @@ extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
 }
 extern "C" uint64_t read_device(unsigned addr, unsigned width) {
     auto& mem = kernel().memory();
+    if (addr == 0x10000000u && width == 4) {
+        static auto last_t0 = std::chrono::steady_clock::now();
+        const auto now = std::chrono::steady_clock::now();
+        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_t0).count();
+        if (us >= 50) {
+            last_t0 = now;
+            mem.advanceEeTimers(static_cast<uint64_t>(us) * 295ull);
+        }
+    }
     switch (width) {
         case 1: return mem.read8(addr);
         case 2: return mem.read16(addr);
@@ -83,7 +92,10 @@ extern "C" void write_device(unsigned addr, unsigned width, uint64_t value) {
             mem.write32(addr, value);
             kernel().drainCompletedDmacHandlers(mem.getRDRAM());
             break;
-        case 8: mem.write64(addr, value); break;
+        case 8:
+            mem.write64(addr, value);
+            kernel().drainCompletedDmacHandlers(mem.getRDRAM());
+            break;
         default: throw std::runtime_error("Invalid device write width");
     }
 }
@@ -637,8 +649,10 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         inactive = now - last_main >= std::chrono::seconds(5);
     }
     if ((blocks_executed / 1000000) != (prev_blocks / 1000000))
-        fprintf(stderr, "EE progress blocks=%u pc=%08x ra=%08x\n",
-                blocks_executed, ctx->pc, getRegU32(ctx, 31));
+        fprintf(stderr, "EE progress blocks=%u pc=%08x ra=%08x gif=%llu dma=%llu\n",
+                blocks_executed, ctx->pc, getRegU32(ctx, 31),
+                (unsigned long long)runtime->memory().gifCopyCount(),
+                (unsigned long long)runtime->memory().dmaStartCount());
     if (syscall_pc) {
         if (!quiet_mode())
             fprintf(stderr, "EE tid=%d syscall=%x at %08x\n", runtime->eeScheduler().currentThreadId(),
@@ -693,6 +707,7 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         }
     }
     deliver_iop_command(*runtime);
+    runtime->drainCompletedDmacHandlers(guest_ram());
     {
         static uint64_t last_gs_vsync_tick = 0;
         static uint64_t last_gs_irq_csr = 0;
