@@ -40,7 +40,7 @@ def generate(elf, offset, base, build, statement):
             at, high = upper[rs]
             imm = instruction & 0xffff
             target = high + (imm - 65536 if op == 9 and imm >= 32768 else imm)
-            if addr - at <= 128 and base <= target < 0x471100 and target % 16 == 0:
+            if addr - at <= 128 and base <= target < 0x471100 and target % 8 == 0:
                 pending.append(target)
         leaf = addr % 16 == 0 and (instruction == 0x03e00008 or word(addr + 4) == 0x03e00008
                                      or instruction >> 26 == 2 or word(addr + 4) >> 26 == 2)

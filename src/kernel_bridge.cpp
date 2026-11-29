@@ -2,6 +2,8 @@
 #include "ps2_iop_transport.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ee_scheduler.h"
+#include <raylib.h>
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
@@ -9,6 +11,7 @@
 #include <deque>
 #include <map>
 #include <stdexcept>
+#include <thread>
 
 static PS2Runtime& kernel() {
     static PS2Runtime runtime;
@@ -167,7 +170,27 @@ static void timer_callback(uint8_t *memory, R5900Context *ctx, PS2Runtime *runti
 extern "C" unsigned execute_guest_block(unsigned, void *, float *, float *, uint32_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint32_t *, void *, void *, float *, unsigned *, unsigned *);
 extern "C" unsigned char *guest_ram();
 static unsigned blocks_executed;
-static constexpr unsigned block_limit = 30000000;
+static bool windowed_mode() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("GRADIUS_WINDOW");
+        return env && *env && *env != '0';
+    }();
+    return enabled;
+}
+static bool quiet_mode() {
+    static const bool enabled = []() {
+        const char *env = std::getenv("GRADIUS_QUIET");
+        return windowed_mode() || (env && *env && *env != '0');
+    }();
+    return enabled;
+}
+static unsigned block_limit() {
+    static const unsigned limit = []() {
+        const char *env = std::getenv("GRADIUS_BLOCK_LIMIT");
+        return env && *env ? static_cast<unsigned>(std::strtoul(env, nullptr, 10)) : 30000000u;
+    }();
+    return limit;
+}
 static bool worker_ran, worker_waited, sif_dma_called, cd_initialized, reset_requested;
 static FILE *disc_image;
 static unsigned disc_stride, disc_offset;
@@ -532,10 +555,11 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         fprintf(stderr, "EE progress blocks=%u pc=%08x ra=%08x\n",
                 blocks_executed, pc, getRegU32(ctx, 31));
     if (syscall_pc) {
-        fprintf(stderr, "EE tid=%d syscall=%x at %08x\n", runtime->eeScheduler().currentThreadId(),
-                getRegU32(ctx, 3), syscall_pc);
+        if (!quiet_mode())
+            fprintf(stderr, "EE tid=%d syscall=%x at %08x\n", runtime->eeScheduler().currentThreadId(),
+                    getRegU32(ctx, 3), syscall_pc);
         const auto number = getRegU32(ctx, 3);
-        if (blocks_executed > 23000000 && number == 0x44 && runtime->eeScheduler().currentThreadId() == 1)
+        if (!quiet_mode() && blocks_executed > 23000000 && number == 0x44 && runtime->eeScheduler().currentThreadId() == 1)
             fprintf(stderr, "Main WaitSema id=%u caller=%08x\n", getRegU32(ctx,4),getRegU32(ctx,31));
         if (syscall_pc == 0x101c20 && font_count) {
             if (std::memcmp(guest_ram() + font_destination, expected_font.data() + font_offset, font_count))
@@ -599,10 +623,12 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
             runtime->eeScheduler().dispatchIrq(false, 0u);
         last_gs_irq_csr = unmasked;
     }
-    if (inactive || unknown || (ctx->pc && !runtime->hasFunction(ctx->pc)) || blocks_executed >= block_limit) {
+    const bool hit_budget = !windowed_mode() && blocks_executed >= block_limit();
+    const bool hit_idle = !windowed_mode() && inactive;
+    if (hit_idle || unknown || (ctx->pc && !runtime->hasFunction(ctx->pc)) || hit_budget) {
         fprintf(stderr, "EE stopped tid=%d pc=%08x blocks=%u worker_ran=%d reason=%s\n",
                 runtime->eeScheduler().currentThreadId(), ctx->pc, blocks_executed, worker_ran,
-                inactive ? "main thread idle" : unknown ? "instruction" : blocks_executed >= block_limit ? "block budget" : "indirect target");
+                hit_idle ? "main thread idle" : unknown ? "instruction" : hit_budget ? "block budget" : "indirect target");
         auto& mem = runtime->memory();
         fprintf(stderr, "GS writes=%llu GIF copies=%llu DMA starts=%llu\n",
                 (unsigned long long)mem.gsWriteCount(), (unsigned long long)mem.gifCopyCount(),
@@ -644,7 +670,56 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
     if (runtime.memory().read32(0x10001010) & 0x400)
         throw std::runtime_error("Timer compare fired early");
     scheduler.accountCycles(1);
-    scheduler.run();
+    if (windowed_mode()) {
+        SetConfigFlags(FLAG_WINDOW_RESIZABLE);
+        InitWindow(960, 672, "Gradius V");
+        InitAudioDevice();
+        runtime.audioBackend().setAudioReady(IsAudioDeviceReady());
+        SetTargetFPS(60);
+        std::atomic<bool> done{false};
+        std::thread game_thread([&]() {
+            scheduler.run();
+            done.store(true, std::memory_order_release);
+        });
+        Texture2D tex{};
+        uint32_t tex_w = 0, tex_h = 0;
+        std::vector<uint8_t> rgba;
+        while (!WindowShouldClose() && !done.load(std::memory_order_acquire)) {
+            uint32_t w = 0, h = 0;
+            if (runtime.gs().copyLatchedHostPresentationFrame(rgba, w, h) &&
+                w && h && rgba.size() == uint64_t(w) * h * 4) {
+                if (w != tex_w || h != tex_h) {
+                    if (tex.id) UnloadTexture(tex);
+                    Image img{rgba.data(), static_cast<int>(w), static_cast<int>(h), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+                    tex = LoadTextureFromImage(img);
+                    tex_w = w;
+                    tex_h = h;
+                } else {
+                    UpdateTexture(tex, rgba.data());
+                }
+            }
+            BeginDrawing();
+            ClearBackground(BLACK);
+            if (tex.id) {
+                const float sw = static_cast<float>(GetScreenWidth());
+                const float sh = static_cast<float>(GetScreenHeight());
+                const float scale = std::min(sw / static_cast<float>(tex_w), sh / static_cast<float>(tex_h));
+                const float dw = static_cast<float>(tex_w) * scale;
+                const float dh = static_cast<float>(tex_h) * scale;
+                DrawTexturePro(tex, {0.0f, 0.0f, static_cast<float>(tex_w), static_cast<float>(tex_h)},
+                               {(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh}, {0.0f, 0.0f}, 0.0f, WHITE);
+            }
+            EndDrawing();
+        }
+        scheduler.requestStop();
+        game_thread.join();
+        if (tex.id) UnloadTexture(tex);
+        CloseAudioDevice();
+        CloseWindow();
+        std::exit(0);
+    } else {
+        scheduler.run();
+    }
     if (!resumed_main || !worker_ran || !worker_waited || !sif_dma_called || !cd_initialized || !reset_requested || !post_boot_cd_call || !game_file_service)
         throw std::runtime_error("Missing worker, disc init or post-reboot RPC service");
     if (expected_font.empty() || font_offset != expected_font.size())
