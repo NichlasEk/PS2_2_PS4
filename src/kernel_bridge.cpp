@@ -2,6 +2,7 @@
 #include "ps2_iop_transport.h"
 #include "ps2_runtime_macros.h"
 #include "runtime/ee_scheduler.h"
+#include "runtime/gs/gs_cpu_backend.h"
 #include <raylib.h>
 #include <atomic>
 #include <chrono>
@@ -891,6 +892,15 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         InitAudioDevice();
         runtime.audioBackend().setAudioReady(IsAudioDeviceReady());
         SetTargetFPS(60);
+        {
+            const char *async_env = std::getenv("PS2X_GS_ASYNC");
+            if (!async_env || async_env[0] != '0') {
+                auto backend = std::make_unique<GSCpuBackend>();
+                backend->SetAsync(true);
+                backend->SetDisplayRegisters(&runtime.memory().gs());
+                runtime.gs().setRasterBackend(std::move(backend));
+            }
+        }
         std::atomic<bool> done{false};
         std::thread game_thread([&]() {
             scheduler.run();
