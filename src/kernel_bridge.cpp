@@ -347,7 +347,7 @@ bool gradius_disc_lookup(std::string_view path, uint8_t (&record)[32]) {
 bool gradius_disc_read(uint32_t lsn, uint32_t count, uint8_t *data) {
     for (uint32_t i = 0; i < count; ++i)
         if (!read_disc_sector(lsn + i, data + size_t(i) * 2048)) return false;
-    fprintf(stderr, "CD read lsn=%u sectors=%u\n", lsn, count);
+    if (!quiet_mode()) fprintf(stderr, "CD read lsn=%u sectors=%u\n", lsn, count);
     return true;
 }
 // LOADFILE search uses the IRX internal name from PT_SCE_IOPMOD.
@@ -624,9 +624,10 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
         } else {
             result = PS2IopTransport::handleRpc(&runtime, guest_ram(), ctx, request);
         }
-        fprintf(stderr, "IOP RPC sid=%08x function=%x recv=%u handled=%d result=%x\n",
-                request.sid, request.function, packet[11], result.handled,
-                packet[11] >= 4 ? mem.read32(packet[10]) : 0);
+        if (!quiet_mode())
+            fprintf(stderr, "IOP RPC sid=%08x function=%x recv=%u handled=%d result=%x\n",
+                    request.sid, request.function, packet[11], result.handled,
+                    packet[11] >= 4 ? mem.read32(packet[10]) : 0);
         if (!result.handled) throw std::runtime_error("Unimplemented IOP RPC");
         if (iop_booted && request.sid == 0x80000593 && request.function == 0x22 &&
             request.receive.size == 4 && mem.read32(request.receive.address) == 1)
@@ -748,7 +749,7 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     const auto pc = ctx->pc;
     unsigned syscall_pc = 0, unknown = 0, executed = 0;
     if (pc == 0x101a60) worker_ran = runtime->eeScheduler().currentThreadId() == 2;
-    const unsigned max_blocks = windowed_mode() ? 256u :
+    const unsigned max_blocks = windowed_mode() ? 1024u :
         std::min(256u, blocks_executed < block_limit() ? block_limit() - blocks_executed : 1u);
     ctx->pc = execute_guest_block(pc, ctx->r, ctx->f, &ctx->f_acc, &ctx->fcr31, &ctx->hi, &ctx->lo, &ctx->hi1, &ctx->lo1, &ctx->sa, ctx->vu0_vf, &ctx->vu0_acc, &ctx->vu0_q, max_blocks, &executed, &syscall_pc, &unknown);
     const unsigned prev_blocks = blocks_executed;
