@@ -503,8 +503,8 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
             std::memcpy(w, guest_ram() + src, std::min<size_t>(sizeof(w), request.send.size));
             uint32_t ret = 1;
             switch (w[3]) {
-                case 0: st_lsn = w[0]; ret = 1; break; // START
-                case 1: { // READ
+                case 1: st_lsn = w[0]; ret = 1; break; // START
+                case 2: { // READ
                     const uint32_t n = w[1];
                     const uint32_t ee_buf = w[2] & 0x1fffffffu;
                     if (n && ee_buf <= (32u << 20) && uint64_t(n) * 2048 <= (32u << 20) - ee_buf &&
@@ -516,11 +516,11 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
                     }
                     break;
                 }
-                case 2: ret = 1; break; // STOP
-                case 3: case 8: st_lsn = w[0]; ret = 1; break; // SEEK / SEEKF
-                case 4: st_bufmax = w[0] ? w[0] : 64; ret = 1; break; // INIT
-                case 5: ret = st_bufmax; break; // STAT
-                case 6: case 7: ret = 1; break; // PAUSE / RESUME
+                case 3: ret = 1; break; // STOP
+                case 4: case 9: st_lsn = w[0]; ret = 1; break; // SEEK / SEEKF
+                case 5: st_bufmax = w[0] ? w[0] : 64; ret = 1; break; // INIT
+                case 6: ret = st_bufmax; break; // STAT
+                case 7: case 8: ret = 1; break; // PAUSE / RESUME
                 default: ret = 0; break;
             }
             if (request.receive.size >= 4 && dst <= (32u << 20) - 4)
