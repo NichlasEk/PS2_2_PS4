@@ -651,7 +651,6 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         if (vsync_tick != last_gs_vsync_tick) {
             last_gs_vsync_tick = vsync_tick;
             runtime->memory().gs().csr.fetch_or(0x8ull, std::memory_order_acq_rel);
-            if (windowed_mode()) pump_window(*runtime);
         }
         const uint64_t csr = runtime->memory().gs().csr.load(std::memory_order_acquire);
         const uint64_t imr = runtime->memory().gs().imr;
@@ -659,14 +658,6 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         if (unmasked & ~last_gs_irq_csr)
             runtime->eeScheduler().dispatchIrq(false, 0u);
         last_gs_irq_csr = unmasked;
-    }
-    if (windowed_mode() && ((blocks_executed >> 12) != (prev_blocks >> 12) || (blocks_executed - prev_blocks) >= 256)) {
-        static auto last_draw = std::chrono::steady_clock::now();
-        auto now = std::chrono::steady_clock::now();
-        if (now - last_draw >= std::chrono::milliseconds(16)) {
-            last_draw = now;
-            pump_window(*runtime);
-        }
     }
     const bool hit_budget = !windowed_mode() && blocks_executed >= block_limit();
     const bool hit_idle = !windowed_mode() && inactive;
@@ -720,8 +711,17 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         InitWindow(960, 672, "Gradius V");
         InitAudioDevice();
         runtime.audioBackend().setAudioReady(IsAudioDeviceReady());
-        pump_window(runtime);
-        scheduler.run();
+        SetTargetFPS(60);
+        std::atomic<bool> done{false};
+        std::thread game_thread([&]() {
+            scheduler.run();
+            done.store(true, std::memory_order_release);
+        });
+        while (!WindowShouldClose() && !done.load(std::memory_order_acquire)) {
+            pump_window(runtime);
+        }
+        scheduler.requestStop();
+        game_thread.join();
         if (window_tex.id) UnloadTexture(window_tex);
         CloseAudioDevice();
         CloseWindow();
