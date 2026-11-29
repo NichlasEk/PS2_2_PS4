@@ -507,10 +507,20 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
                 case 2: { // READ
                     const uint32_t n = w[1];
                     const uint32_t ee_buf = w[2] & 0x1fffffffu;
-                    if (n && ee_buf <= (32u << 20) && uint64_t(n) * 2048 <= (32u << 20) - ee_buf &&
-                        gradius_disc_read(st_lsn, n, guest_ram() + ee_buf)) {
-                        st_lsn += n;
-                        ret = n;
+                    const bool skip_movies = std::getenv("GRADIUS_SKIP_MOVIES") && *std::getenv("GRADIUS_SKIP_MOVIES") != '0';
+                    if (n && ee_buf <= (32u << 20) && uint64_t(n) * 2048 <= (32u << 20) - ee_buf) {
+                        if (skip_movies) {
+                            std::memset(guest_ram() + ee_buf, 0, size_t(n) * 2048);
+                            guest_ram()[ee_buf + 2] = 0x01;
+                            guest_ram()[ee_buf + 3] = 0xb9; // MPEG2 Program End Code
+                            st_lsn += n;
+                            ret = n;
+                        } else if (gradius_disc_read(st_lsn, n, guest_ram() + ee_buf)) {
+                            st_lsn += n;
+                            ret = n;
+                        } else {
+                            ret = 0;
+                        }
                     } else {
                         ret = 0;
                     }
