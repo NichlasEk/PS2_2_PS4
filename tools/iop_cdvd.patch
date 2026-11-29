@@ -10,6 +10,14 @@
  
  namespace ps2x::iop::detail
  {
+@@ -266,6 +269,7 @@
+                 return true;
+ 
+             case 10: // sceCdSearchFile
++            case 84: // sceCdLayerSearchFile
+                 cpu.gpr[2] = searchFile(a0, a1) ? 1u : 0u;
+                 return true;
+ 
 @@ -631,18 +634,9 @@
                  return false;
  
