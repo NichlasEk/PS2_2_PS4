@@ -52,7 +52,7 @@ extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
     kernel().memory().write128(addr, _mm_set_epi64x(high, low));
 }
 static bool iop_booted;
-bool gradius_movie_active;
+bool gradius_movie_active, gradius_audio_rt_active;
 static std::atomic<uint64_t> presented_movie_gif{0};
 std::atomic<uint64_t> gradius_pad_state{0x7f7f7f7fffffull};
 static void advance_realtime_timers(PS2Memory& mem) {
@@ -86,15 +86,6 @@ extern "C" uint64_t read_device(unsigned addr, unsigned width) {
 }
 extern "C" void write_device(unsigned addr, unsigned width, uint64_t value) {
     auto& mem = kernel().memory();
-    if (gradius_movie_active &&
-        (addr == 0x10003010u || addr == 0x10009000u || addr == 0x1000a000u ||
-         addr == 0x10009030u || addr == 0x1000a030u)) {
-        static int mv_dma_log = 0;
-        if (mv_dma_log < 30) {
-            ++mv_dma_log;
-            fprintf(stderr, "MV WDEV #%d addr=%08x val=%08llx\n", mv_dma_log, addr, (unsigned long long)value);
-        }
-    }
     if (addr == 0x12001000u && (width == 4 || width == 8)) {
         constexpr uint64_t w1c = 0x1full;
         constexpr uint64_t ro = 0x2000ull;
@@ -560,6 +551,7 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
             std::memcpy(guest_ram() + dst, reply, sizeof(reply));
             fprintf(stderr, "LOADFILE %.*s id=%d start=%d\n", (int)full.size(), path,
                     module.moduleId, module.startResult);
+            if (full.ends_with("CDVDSTM.IRX;1")) gradius_audio_rt_active = true;
             result.handled = true;
         } else if (request.sid == 0x80000006 && request.function == 9) {
             const auto src = request.send.address & 0x1fffffffu;
