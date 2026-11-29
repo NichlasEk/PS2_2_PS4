@@ -43,14 +43,20 @@ def translate(word, pc):
     raise ValueError(f'Unsupported instruction at {pc:#x}: {word:#010x}')
 
 
-def main():
-    args = argparse.ArgumentParser(description=__doc__)
-    args.add_argument('disc', type=Path)
-    image = args.parse_args().disc
+def read_gradius_elf(image):
     with image.open('rb') as disc:
         elf = Disc(disc).lookup('SLUS_207.12')
     if hashlib.sha256(elf).hexdigest() != ELF_HASH:
         raise SystemExit('Expected Gradius V US boot ELF')
+    return elf
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument('disc', type=Path)
+    args.add_argument('--kernel', action='store_true', help='also generate the SetupHeap continuation')
+    options = args.parse_args()
+    elf = read_gradius_elf(options.disc)
     entry, phoff = struct.unpack_from('<II', elf, 24)
     kind, offset, base, _, length = struct.unpack_from('<5I', elf, phoff)
     if kind != 1 or not base <= entry < base + length:
@@ -88,6 +94,17 @@ def main():
             if address in labels:
                 print(f'pc_{address:x}:', file=generated)
             print('    ' + line, file=generated)
+    # Translate the straight-line continuation after SetupThread so the game
+    # itself consumes the return value and supplies the SetupHeap arguments.
+    if options.kernel:
+        with (build/'startup_heap.inc').open('w') as generated:
+            for address in range(pc + 4, pc + 4 + 128, 4):
+                word, = struct.unpack_from('<I', elf, offset + address - base)
+                print('    ' + translate(word, address), file=generated)
+                if word == 12:
+                    break
+            else:
+                raise ValueError('Missing second startup syscall')
     exe = build/'startup-host'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
                     '-I', str(build), str(ROOT/'src/startup_probe.c'), '-o', str(exe)], check=True)

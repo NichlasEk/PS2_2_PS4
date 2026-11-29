@@ -24,6 +24,13 @@ static unsigned startup(void) {
 #include "startup.inc"
 }
 
+#ifdef PS2RECOMP_KERNEL
+extern void runtime_syscall(unsigned pc, void *registers, unsigned char *memory);
+static unsigned heap_setup(void) {
+#include "startup_heap.inc"
+}
+#endif
+
 int main(void) {
     // Seed guest state to distinguish initialization from a no-op.
     memset(ram, 0xa5, sizeof(ram));
@@ -53,6 +60,16 @@ int main(void) {
 #endif
     fprintf(report, "Startup verified: PC=0x%08x syscall=0x%02x cleared=%u bytes\n",
            pc, (unsigned)r[3].low, stored);
+#ifdef PS2RECOMP_KERNEL
+    runtime_syscall(pc, r, ram);
+    pc = heap_setup();
+    if (pc != 0x1001e4 || r[29].low != 0x02000000 || r[3].low != 0x3d ||
+        r[4].low != 0x4bf780 || (uint32_t)r[5].low != UINT32_MAX) return 1;
+    runtime_syscall(pc, r, ram);
+    if (r[2].low != 0x4bf780) return 1;
+    fprintf(report, "Kernel startup verified: sp=0x%08x heap=0x%08x next_pc=0x%08x\n",
+            (unsigned)r[29].low, (unsigned)r[2].low, pc + 4);
+#endif
     fflush(report);
 #ifdef STARTUP_PS4
     fclose(report);

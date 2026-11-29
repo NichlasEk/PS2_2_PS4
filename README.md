@@ -31,6 +31,10 @@ The first command verifies the ELF hash, translates the entry block into C under
 
 Both the Linux executable and the PS4 executable running in shadPS4 reached the first kernel call at guest PC `0x001001c8` with syscall number `0x3c` (SetupThread). The probe seeds guest memory with a marker and verifies that startup cleared exactly 234,368 bytes beginning at `0x00486400`. It also checks the call arguments. The PS4 executable writes its result to `/data/gradius-v-startup.log`.
 
-The probe stops before the kernel handles SetupThread. Thread and heap setup are the next milestones. Graphics, audio and physical PS4 execution remain untested.
+### External tools and kernel startup
+
+We use EERecomp to map candidate functions and PS2Recomp to run the translated startup through the EE kernel calls on Linux. The pinned tool checkouts live locally under `external/`. [Tool descriptions and reproducible commands](external/README.md)
+
+The Linux kernel probe reached `0x001001e8` after SetupThread and SetupHeap. The translated guest code set its stack pointer to `0x02000000`. The runtime configured the heap at `0x004bf780` with limit `0x01f00000`. The next instruction calls guest function `0x0010a048`. The independent OpenOrbis probe still stops at the first syscall. Graphics, audio and physical PS4 execution remain untested.
 
 The companion [PS1_2_PS4 project](https://github.com/NichlasEk/PS1_2_PS4) contains the Little Ralph and Worms Armageddon ports.

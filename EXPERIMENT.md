@@ -12,3 +12,9 @@ The analyzer reported 14,991 candidate functions (one entry point, 7,955 call ta
 The generated entry function calls the syscall handler at guest PC 0x001001c8 and copies v0 to sp immediately afterward. EERecomp's SetupThread handler writes the computed stack to sp and returns zero in v0. That combination would clear the stack pointer on return. [EERecomp kernel implementation](https://github.com/danny199012/PS2-Recomp-Tool/blob/71aaba36d61201c3b023f74333d2e0eaa469ffb1/runtime/src/kernel.cpp#L992-L997)
 
 PS2Recomp's handler returns the stack pointer in v0. For this ELF the observed stack base 0x01f00000 and size 0x00100000 take its explicit-stack branch, yielding 0x02000000. This is a source-level prediction. The next comparative test is to run the translated entry through SetupThread and SetupHeap and check the resulting registers against the existing startup probe. [PS2Recomp kernel implementation](https://github.com/ran-j/PS2Recomp/blob/ccc1655f4fe015b1615eb1a5d63e15acf6d69561/ps2xRuntime/src/lib/Kernel/Syscalls/System.cpp#L471-L545)
+
+## Kernel startup on Linux
+
+Ran the pinned EERecomp analyzer via `tools/map_functions.py`. The 14,991-candidate CSV matched the earlier run byte for byte (SHA-256 `56aeeb4284559952b48d47ae35d2b430173308a89dbafd0c5dbcff678d6ccaa3`).
+
+Ran `tools/test_kernel.sh` against the verified US disc. Our translated entry block passes the guest integer registers and memory into PS2Recomp's numeric syscall dispatcher. The runtime returned a stack pointer of `0x02000000`, which the next translated guest instruction copied into sp. At `0x001001e4` the guest requested heap base `0x004bf780` with size `0xffffffff`. The probe checked the runtime's base and limit as well as the return register. It stopped before the function call at `0x001001e8`. This run exercised both handlers in one runtime instance on Linux.

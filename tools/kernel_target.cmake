@@ -1,0 +1,12 @@
+# Called by project(PS2RetroX) while configuring the pinned upstream checkout.
+function(add_gradius_probe)
+    set(root "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/..")
+    add_executable(gradius_kernel "${root}/src/startup_probe.c" "${root}/src/kernel_bridge.cpp")
+    target_sources(gradius_kernel PRIVATE "${CMAKE_SOURCE_DIR}/ps2xTest/src/test_function_table.cpp")
+    target_compile_features(gradius_kernel PRIVATE cxx_std_20)
+    target_compile_options(gradius_kernel PRIVATE -msse4.1)
+    target_compile_definitions(gradius_kernel PRIVATE PS2RECOMP_KERNEL)
+    target_include_directories(gradius_kernel PRIVATE "${root}/build")
+    target_link_libraries(gradius_kernel PRIVATE ps2_runtime)
+endfunction()
+cmake_language(DEFER CALL add_gradius_probe)

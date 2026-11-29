@@ -8,3 +8,6 @@
 *.[pP][kK][gG]
 
 __pycache__/
+
+/external/PS2Recomp/
+/external/PS2-Recomp-Tool/
