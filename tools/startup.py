@@ -43,26 +43,31 @@ def translate(word, pc):
     raise ValueError(f'Unsupported instruction at {pc:#x}: {word:#010x}')
 
 
+def statement(word, addr):
+    op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
+    disp = struct.unpack('<h', struct.pack('<H', word & 65535))[0]
+    ea = f'(uint32_t)r[{rs}].low + (uint32_t)({disp})'
+    if op in (43, 63):
+        return f'write_guest({ea}, {4 if op == 43 else 8}, r[{rt}].low);'
+    if op == 35:
+        return f'r[{rt}].low = sx32((uint32_t)read_guest({ea}, 4));'
+    if op == 55:
+        return f'r[{rt}].low = read_guest({ea}, 8);'
+    if op == 0 and word & 63 == 45:
+        return f'r[{word >> 11 & 31}].low = r[{rs}].low + r[{rt}].low;'
+    if op == 0 and word & 63 == 43:
+        return f'r[{word >> 11 & 31}].low = r[{rs}].low < r[{rt}].low;'
+    if op == 0 and word & 63 == 10:
+        return f'if (!r[{rt}].low) r[{word >> 11 & 31}].low = r[{rs}].low;'
+    if word == 12:
+        return f'runtime_syscall(0x{addr:x}, r, ram);'
+    return translate(word, addr)
+
+
 def emit_kernel_calls(elf, offset, base, pc, output):
     """Follow direct calls up to the next init routine; check returns at runtime."""
     def word_at(addr):
         return struct.unpack_from('<I', elf, offset + addr - base)[0]
-
-    def statement(word, addr):
-        op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
-        disp = struct.unpack('<h', struct.pack('<H', word & 65535))[0]
-        ea = f'(uint32_t)r[{rs}].low + (uint32_t)({disp})'
-        if op in (43, 63):
-            return f'write_guest({ea}, {4 if op == 43 else 8}, r[{rt}].low);'
-        if op == 35:
-            return f'r[{rt}].low = sx32((uint32_t)read_guest({ea}, 4));'
-        if op == 55:
-            return f'r[{rt}].low = read_guest({ea}, 8);'
-        if op == 0 and word & 63 == 45:
-            return f'r[{word >> 11 & 31}].low = r[{rs}].low + r[{rt}].low;'
-        if word == 12:
-            return f'runtime_syscall(0x{addr:x}, r, ram);'
-        return translate(word, addr)
 
     returns = []
     for _ in range(256):
@@ -84,6 +89,52 @@ def emit_kernel_calls(elf, offset, base, pc, output):
         print('    ' + statement(word_at(pc + 4), pc + 4), file=output)
         pc = target
     raise ValueError('Kernel init exceeded probe instruction bound')
+
+
+def emit_search(elf, offset, base, start, end, output):
+    """Translate one bounded function, including R5900 branch-likely delay slots."""
+    words = {pc: struct.unpack_from('<I', elf, offset + pc - base)[0]
+             for pc in range(start, end, 4)}
+    labels = set()
+    code = {}
+    pc = start
+    while pc < end:
+        word = words[pc]
+        op = word >> 26
+        if op in (4, 5, 20, 21):
+            displacement = struct.unpack('<h', struct.pack('<H', word & 65535))[0]
+            target = pc + 4 + 4 * displacement
+            labels.add(target)
+            cond = '==' if op in (4, 20) else '!='
+            test = f'r[{word >> 21 & 31}].low {cond} r[{word >> 16 & 31}].low'
+            delay = statement(words[pc + 4], pc + 4)
+            if op in (20, 21):
+                code[pc] = f'if ({test}) {{ {delay} goto pc_{target:x}; }}'
+            else:
+                code[pc] = f'{{ int taken = {test}; {delay} if (taken) goto pc_{target:x}; }}'
+        elif op == 3:
+            target = ((pc + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
+            if target != 0x109ef0:
+                raise ValueError(f'Unexpected search call at {pc:#x}')
+            delay = statement(words[pc + 4], pc + 4)
+            code[pc] = f'r[31].low = 0x{pc+8:x}; {delay} if (search_wrapper() != 0x{pc+8:x}) abort();'
+        elif word == 0x03e00008:
+            delay = statement(words[pc + 4], pc + 4)
+            code[pc] = f'{{ unsigned ret = (unsigned)r[31].low; {delay} return ret; }}'
+        else:
+            if word == 12:
+                code[pc] = f'search_syscall(0x{pc:x}, r, ram);'
+            else:
+                code[pc] = statement(word, pc)
+            pc += 4
+            continue
+        pc += 8
+    if labels - code.keys():
+        raise ValueError('Search branch outside translated block')
+    for pc, line in code.items():
+        if pc in labels:
+            print(f'pc_{pc:x}:', file=output)
+        print('    '+line, file=output)
 
 
 def read_gradius_elf(image):
@@ -152,6 +203,11 @@ def main():
         (build/'kernel-image.bin').write_bytes(elf[offset:offset + (0x486400 - base)])
         with (build/'startup_calls.inc').open('w') as generated:
             emit_kernel_calls(elf, offset, base, address + 4, generated)
+        for name, start, end in [('handler', 0x109eb0, 0x109ef0),
+                                 ('wrapper', 0x109ef0, 0x109f00),
+                                 ('caller', 0x109f84, 0x10a034)]:
+            with (build/f'search_{name}.inc').open('w') as generated:
+                emit_search(elf, offset, base, start, end, generated)
     exe = build/'startup-host'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
                     '-I', str(build), str(ROOT/'src/startup_probe.c'), '-o', str(exe)], check=True)

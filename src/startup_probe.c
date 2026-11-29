@@ -25,6 +25,8 @@ static unsigned startup(void) {
 }
 
 #ifdef PS2RECOMP_KERNEL
+extern void init_kernel_memory(unsigned char *memory);
+extern unsigned registered_handler(unsigned number);
 extern void runtime_syscall(unsigned pc, void *registers, unsigned char *memory);
 static unsigned heap_setup(void) {
 #include "startup_heap.inc"
@@ -32,6 +34,7 @@ static unsigned heap_setup(void) {
 
 static uint64_t read_guest(uint32_t addr, unsigned width) {
     uint64_t value = 0;
+    if (addr >= 0x80000000u && addr < 0x82000000u) addr -= 0x80000000u;
     if (addr > sizeof(ram) - width || addr % width) abort();
     memcpy(&value, ram + addr, width);
     return value;
@@ -44,6 +47,35 @@ static void write_guest(uint32_t addr, unsigned width, uint64_t value) {
 
 static unsigned kernel_calls(void) {
 #include "startup_calls.inc"
+}
+
+static unsigned search_handler(void) {
+#include "search_handler.inc"
+}
+
+static unsigned matches[2], searches;
+
+// The search handler is a leaf. Run it synchronously in its own register
+// context and return only v0, as the EE syscall override completion does.
+static void search_syscall(unsigned pc, void *regs, unsigned char *memory) {
+    if (pc != 0x109ef4 || regs != r || memory != ram || searches >= 2 ||
+        registered_handler((unsigned)r[3].low) != 0x109eb0) abort();
+    Reg saved[32];
+    memcpy(saved, r, sizeof(r));
+    r[31].low = 0;
+    if (search_handler() != 0) abort();
+    Reg result = r[2];
+    memcpy(r, saved, sizeof(r));
+    r[2] = result;
+    matches[searches++] = (unsigned)result.low;
+}
+
+static unsigned search_wrapper(void) {
+#include "search_wrapper.inc"
+}
+
+static unsigned discover_table(void) {
+#include "search_caller.inc"
 }
 #endif
 
@@ -89,6 +121,7 @@ int main(void) {
     if (!image || fread(ram + 0x100000, 1, initialized, image) != initialized ||
         fgetc(image) != EOF || ferror(image)) return 1;
     fclose(image);
+    init_kernel_memory(ram);
     runtime_syscall(pc, r, ram);
     pc = heap_setup();
     if (pc != 0x1001e4 || r[29].low != 0x02000000 || r[3].low != 0x3d ||
@@ -105,6 +138,13 @@ int main(void) {
         read_guest(0x11f80 + 4*0x83, 4) != 0x109eb0 ||
         read_guest(0x11f80 + 4*0x5a, 4) != 0x109e78) return 1;
     fprintf(report, "Kernel init verified: semaphore IDs=%u,%u registered=0x83,0x5a next_pc=0x%08x\n", first, second, pc);
+    pc = discover_table();
+    uint32_t table = read_guest(0x3e7ab8, 4);
+    if (pc != 0x10a060 || r[29].low != 0x1fffff0 || searches != 2 ||
+        table != 0x80011f80 || matches[0] != table + 4*0x83 ||
+        matches[1] != table + 4*0x5a) return 1;
+    fprintf(report, "Guest search verified: matches=%08x,%08x table=%08x return=%08x\n",
+            matches[0], matches[1], table, pc);
 #endif
     fflush(report);
 #ifdef STARTUP_PS4

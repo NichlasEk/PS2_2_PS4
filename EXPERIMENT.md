@@ -24,3 +24,9 @@ Ran `tools/test_kernel.sh` against the verified US disc. Our translated entry bl
 Ran `bash tools/test_kernel.sh /path/to/GRADIUS_V.iso` on Linux. The generator follows direct guest calls and checks each translated return against the link register. Delay-slot stores execute before the transfer. Initialized bytes below the startup clear range come from the verified ELF, including the table of handler addresses.
 
 The guest made two CreateSema calls and stored distinct positive IDs (1 and 2) at 0x003e7ad0 and 0x003e7ad4. The next routine registered handlers for 0x83 and 0x5a. The probe checked both entries in PS2Recomp's guest-visible syscall table, the stack pointer and the return address at PC 0x00109f84. The following instructions prepare a search over the kernel address range starting at 0x80000000. Reproducing that search requires the kernel-memory view that the game expects. This milestone runs in the Linux kernel probe.
+
+## Guest kernel table discovery
+
+The Linux probe now runs the caller and registered search handler translated from the verified ELF. PS2Recomp initializes the guest kernel memory layout. The probe invokes the leaf callback synchronously using its registered address and transfers v0 back to the caller. Scheduler-driven callback delivery is still untested.
+
+The two searches returned 0x8001218c and 0x800120e8. The guest subtracted the respective slot offsets, found that both addresses mapped to the same table, and wrote 0x80011f80 at 0x003e7ab8. The probe checks those values, the restored stack pointer and the return PC 0x0010a060. The next direct call targets 0x0010a528, which tests bit 8 of the emulated hardware register at 0x10001810.

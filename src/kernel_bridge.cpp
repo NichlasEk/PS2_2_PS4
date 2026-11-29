@@ -2,8 +2,24 @@
 #include <cstring>
 #include <stdexcept>
 
-extern "C" void runtime_syscall(unsigned pc, void *registers, unsigned char *memory) {
+static PS2Runtime& kernel() {
     static PS2Runtime runtime;
+    return runtime;
+}
+
+extern "C" void init_kernel_memory(unsigned char *memory) {
+    kernel().initializeEeKernelState(memory);
+}
+
+extern "C" unsigned registered_handler(unsigned number) {
+    uint32_t address = 0;
+    if (!kernel().findEeSyscallOverride(number, address))
+        throw std::runtime_error("Missing guest syscall handler");
+    return address;
+}
+
+extern "C" void runtime_syscall(unsigned pc, void *registers, unsigned char *memory) {
+    auto& runtime = kernel();
     auto& cpu = runtime.cpu();
     static_assert(sizeof(cpu.r) == 32 * 16);
     std::memcpy(cpu.r, registers, sizeof(cpu.r));
