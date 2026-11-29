@@ -55,7 +55,16 @@ function(add_gradius_probe)
     get_target_property(runtime_sources ps2_runtime SOURCES)
     list(REMOVE_ITEM runtime_sources "src/lib/vu/ps2_vu1_core.cpp" "src/lib/vu/ps2_vu1_upper.cpp" "src/lib/vu/ps2_vu1_lower.cpp")
     set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources};${local_vu1_unity}")
-    target_include_directories(ps2_runtime PRIVATE "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib" "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu")
+    # Keep async GS pipelining across GS_REG_FINISH so EE/VU1 and GSThread run in parallel instead of ping-ponging.
+    set(gs_cpu_src "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs/gs_cpu_backend.cpp")
+    file(READ "${gs_cpu_src}" gs_cpu_source)
+    string(REPLACE "if (m_async && reason == GSSyncReason::Presentation)\n        return;" "if (m_async && (reason == GSSyncReason::Presentation || reason == GSSyncReason::Finish))\n        return;" gs_cpu_source "${gs_cpu_source}")
+    set(local_gs_cpu "${CMAKE_BINARY_DIR}/GradiusGsCpuBackend.cpp")
+    file(CONFIGURE OUTPUT "${local_gs_cpu}" CONTENT "${gs_cpu_source}" @ONLY)
+    get_target_property(runtime_sources ps2_runtime SOURCES)
+    list(REMOVE_ITEM runtime_sources "src/lib/gs/gs_cpu_backend.cpp")
+    set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources};${local_gs_cpu}")
+    target_include_directories(ps2_runtime PRIVATE "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib" "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu" "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/gs")
     target_compile_options(ps2_runtime PRIVATE -fno-math-errno -fno-trapping-math)
     # The upstream CDVD search uses synthetic LSNs from a host directory.
     # Supply the mounted disc to both search and read, preserving IOP callbacks.
