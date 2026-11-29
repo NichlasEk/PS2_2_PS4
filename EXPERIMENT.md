@@ -54,3 +54,9 @@ Both fresh Linux test processes program count 0, compare 0xffff and mode 0x382, 
 The probe fast-forwards scheduler time to one cycle before compare, checks the clear compare flag, then accounts the final cycle. At 33,553,920 elapsed EE cycles the scheduler dispatches the registered guest handler at 0x0010ac40 with cause 11. The translated handler takes the empty-alarm-list path and writes 0xffffffff to guest RAM at 0x003e8a64. The test stops at 0x0010adf0 inside the handler. Main-thread gameplay, ISR return and real-time pacing are outside this check.
 
 The first delivery failed with “EE invocation stack space exhausted”. Gradius V occupies the top MiB with its main stack. The Linux probe wraps the pinned runtime's callback stack reservation and, when the normal reservation fails, allocates a 16 KiB aligned block from the configured guest heap for the lifetime of this process. The callback test checks its incoming stack pointer. No physical console was involved.
+
+## Returning from the first Timer 2 interrupt
+
+Ran the Linux kernel probe with both Timer 3 starting conditions on the US disc. After 33,553,920 simulated EE cycles the translated IRQ 11 handler followed the empty-alarm path, cleared the compare latch, set the compare register to zero and returned with its entry stack pointer restored. After the scheduler removed the interrupt invocation, the main thread resumed at 0x0010a070. The probe compared all 128 bits of each of its 32 integer registers with the snapshot taken before delivery.
+
+The resumed guest executed its timer query at 0x0010a8e0, returned 1 and reached 0x0010a078. The next guest call targets 0x00101b38. This run fast-forwarded to the first interrupt and exercised an empty alarm list.

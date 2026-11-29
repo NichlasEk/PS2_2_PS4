@@ -50,7 +50,9 @@ extern "C" unsigned timer2_read(unsigned addr) { return kernel().memory().read32
 extern "C" void timer2_write(unsigned addr, unsigned value) { kernel().memory().write32(addr, value); }
 
 extern "C" unsigned run_guest_irq11(void *regs);
-static bool entered_irq;
+extern "C" unsigned resume_guest_main(void *regs);
+static bool returned_irq, resumed_main;
+static decltype(R5900Context::r) interrupted_regs;
 static uint32_t callback_stack_top;
 static void timer_callback(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     if (ctx->pc != 0x10ac40 || getRegU32(ctx, 4) != 11 ||
@@ -58,18 +60,28 @@ static void timer_callback(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         !(runtime->memory().read32(0x10001010) & 0x400))
         throw std::runtime_error("Unexpected timer callback context");
     ctx->pc = run_guest_irq11(ctx->r);
-    entered_irq = ctx->pc == 0x10adf0;
-    runtime->eeScheduler().requestStop();
+    if (ctx->pc != 0 || getRegU32(ctx, 29) != callback_stack_top || getRegU32(ctx, 2) != 0)
+        throw std::runtime_error("IRQ handler did not return with restored stack");
+    returned_irq = true;
 }
-static void unexpected_resume(uint8_t *, R5900Context *, PS2Runtime *) {
-    throw std::runtime_error("Main thread resumed before the timer callback");
+static void resume_main(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
+    auto& scheduler = runtime->eeScheduler();
+    if (!returned_irq || ctx->pc != 0x10a070 || scheduler.currentThreadId() != EeScheduler::kMainThreadId ||
+        !scheduler.currentThread()->invocations.empty() ||
+        std::memcmp(ctx->r, interrupted_regs, sizeof(interrupted_regs)) != 0)
+        throw std::runtime_error("Interrupted main-thread state was not restored");
+    ctx->pc = resume_guest_main(ctx->r);
+    resumed_main = true;
+    scheduler.requestStop();
 }
-extern "C" unsigned long long deliver_timer2() {
+extern "C" unsigned long long deliver_timer2(void *regs) {
     auto& runtime = kernel();
     auto& scheduler = runtime.eeScheduler();
     if (!runtime.registerFunction(0x10ac40, timer_callback) ||
-        !runtime.registerFunction(0x10a070, unexpected_resume))
+        !runtime.registerFunction(0x10a070, resume_main))
         throw std::runtime_error("Cannot bind timer probe functions");
+    std::memcpy(interrupted_regs, regs, sizeof(interrupted_regs));
+    std::memcpy(scheduler.currentContext()->r, regs, sizeof(interrupted_regs));
     scheduler.currentContext()->pc = 0x10a070;
     const auto cycles = runtime.memory().cyclesUntilNextEeTimerInterrupt();
     if (!cycles || cycles > UINT32_MAX) throw std::runtime_error("No bounded timer event");
@@ -78,7 +90,7 @@ extern "C" unsigned long long deliver_timer2() {
         throw std::runtime_error("Timer compare fired early");
     scheduler.accountCycles(1);
     scheduler.run();
-    if (!entered_irq) throw std::runtime_error("Timer callback did not reach checkpoint");
+    if (!resumed_main) throw std::runtime_error("Main thread did not resume");
     return cycles;
 }
 

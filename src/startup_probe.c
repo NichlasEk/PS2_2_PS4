@@ -38,7 +38,7 @@ extern unsigned guest_irq_status(void);
 extern void guest_set_eie(int enabled);
 extern unsigned timer2_read(unsigned addr);
 extern void timer2_write(unsigned addr, unsigned value);
-extern unsigned long long deliver_timer2(void);
+extern unsigned long long deliver_timer2(void *regs);
 static unsigned timer_reads, timer_mode;
 
 static uint64_t read_guest(uint32_t addr, unsigned width) {
@@ -159,6 +159,29 @@ static unsigned timer2_program(void) {
 static unsigned irq_enter(void) {
 #include "irq_enter.inc"
 }
+static unsigned update_alarm(void) {
+#include "update_alarm.inc"
+}
+
+static unsigned resume_call(void) {
+#include "resume_call.inc"
+}
+static unsigned timer_running(void) {
+#include "timer_running.inc"
+}
+static unsigned running_return(void) {
+#include "running_return.inc"
+}
+
+unsigned resume_guest_main(void *regs) {
+    memcpy(r, regs, sizeof(r));
+    if (resume_call() != 0x10a8e0 || timer_running() != 0x10a960) abort();
+    unsigned pc = running_return();
+    if (pc != 0x10a078 || r[2].low != 1 || r[29].low != 0x1fffff0) abort();
+    memcpy(regs, r, sizeof(r));
+    return pc;
+}
+
 static unsigned irq_no_alarm(void) {
 #include "irq_no_alarm.inc"
 }
@@ -316,9 +339,10 @@ int main(void) {
     if (irq_disable() != 0x10a770 || timer2_program() != 0x10a070 ||
         r[2].low != 0 || r[29].low != 0x1fffff0 ||
         timer2_read(0x10001010) != 0x382 || timer2_read(0x10001020) != 0xffff) return 1;
-    unsigned long long elapsed = deliver_timer2();
-    if (read_guest(0x3e8a64, 4) != UINT32_MAX) return 1;
-    fprintf(report, "IRQ11 delivered after %llu EE cycles; guest handler reached 0x0010adf0\n", elapsed);
+    unsigned long long elapsed = deliver_timer2(r);
+    if (timer2_read(0x10001020) != 0 || (timer2_read(0x10001010) & 0x400) ||
+        read_guest(0x3e8a64, 4) != UINT32_MAX) return 1;
+    fprintf(report, "IRQ11 delivered after %llu EE cycles; handler returned, main resumed and reached 0x0010a078\n", elapsed);
 #endif
     fflush(report);
 #ifdef STARTUP_PS4

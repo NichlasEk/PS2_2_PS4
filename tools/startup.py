@@ -53,6 +53,18 @@ def statement(word, addr):
         return f'guest_set_eie({int(word == 0x42000038)});'
     if word == 15:
         return 'atomic_thread_fence(memory_order_seq_cst);'
+    if op == 25:  # DADDIU
+        return f'r[{rt}].low = r[{rs}].low + (uint64_t)(int64_t)({disp});'
+    if op == 0 and word & 63 in (0, 20, 56, 60, 62) and word:
+        rd, shift = word >> 11 & 31, word >> 6 & 31
+        fn = word & 63
+        if fn == 0:
+            return f'r[{rd}].low = sx32((uint32_t)r[{rt}].low << {shift});'
+        if fn == 20:
+            return f'r[{rd}].low = r[{rt}].low << (r[{rs}].low & 63);'
+        shift += 32 if fn in (60, 62) else 0
+        operator = '>>' if fn == 62 else '<<'
+        return f'r[{rd}].low = r[{rt}].low {operator} {shift};'
     if op == 11:
         return f'r[{rt}].low = r[{rs}].low < (uint64_t)(int64_t)({disp});'
     if op in (43, 63):
@@ -126,6 +138,12 @@ def emit_block(elf, offset, base, start, end, output, *, calls=None, exits=(), s
                 code[pc] = f'if ({test}) {{ {delay} goto pc_{target:x}; }}'
             else:
                 code[pc] = f'{{ int taken = {test}; {delay} if (taken) goto pc_{target:x}; }}'
+        elif op == 2:
+            target = ((pc + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
+            if not calls or target not in calls:
+                raise ValueError(f'Unexpected tail call at {pc:#x}')
+            delay = statement(words[pc + 4], pc + 4)
+            code[pc] = f'{delay} return {calls[target]}();'
         elif op == 3:
             target = ((pc + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
             delay = statement(words[pc + 4], pc + 4)
@@ -245,7 +263,14 @@ def main():
              {0x10a670: 'timer2_count', 0x10a680: 'timer2_mode', 0x10a690: 'timer2_compare',
               0x1018a8: 'enable_cause', 0x109df8: 'irq_restore'}, ()),
             ('irq_enter', 0x10ac40, 0x10ac94, {}, (0x10ac94, 0x10ade4)),
-            ('irq_no_alarm', 0x10ade4, 0x10adf0, {}, (0x10adf0,)),
+            ('irq_no_alarm', 0x10ade4, 0x10aee0,
+             {0x10a680: 'timer2_mode', 0x10a9f0: 'update_alarm'}, ()),
+            ('update_alarm', 0x10a9f0, 0x10aa5c,
+             {0x10a690: 'timer2_compare', 0x10a680: 'timer2_mode'}, (0x10ab68, 0x10aa5c)),
+            ('resume_call', 0x10a070, 0x10a078, {}, (0x10a8e0,)),
+            ('timer_running', 0x10a8e0, 0x10a928,
+             {0x109da0: 'irq_disable', 0x109df8: 'irq_restore'}, (0x10a928, 0x10a960)),
+            ('running_return', 0x10a960, 0x10a970, {}, ()),
             ('init_small_pool', 0x10b968, 0x10b9b4, {}, ()),
             ('add_irq', 0x100a50, 0x100a60, {}, ()),
             ('call_timer', 0x10a060, 0x10a068, {}, (0x10a528,)),
