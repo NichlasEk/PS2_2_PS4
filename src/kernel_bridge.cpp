@@ -46,13 +46,16 @@ extern "C" void write_fbrst(unsigned value) {
 extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
     kernel().memory().write128(addr, _mm_set_epi64x(high, low));
 }
+static bool iop_booted;
+bool gradius_movie_active;
 static void advance_realtime_timers(PS2Memory& mem) {
     static auto last_tick = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
     const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_tick).count();
     if (us >= 50) {
         last_tick = now;
-        const uint32_t mask = mem.advanceEeTimers(static_cast<uint64_t>(us) * 295ull);
+        const uint64_t cycles = static_cast<uint64_t>(std::min<int64_t>(us, 20000)) * 295ull;
+        const uint32_t mask = mem.advanceEeTimers(cycles);
         for (uint32_t i = 0; i < 4u; ++i) {
             if (mask & (1u << i))
                 kernel().eeScheduler().dispatchIrq(false, 9u + i);
@@ -61,9 +64,9 @@ static void advance_realtime_timers(PS2Memory& mem) {
 }
 extern "C" uint64_t read_device(unsigned addr, unsigned width) {
     auto& mem = kernel().memory();
-    if (addr == 0x10000000u || addr == 0x10000800u ||
-        (addr >= 0x10002000u && addr < 0x10002040u) ||
-        (addr >= 0x1000b000u && addr < 0x1000b800u)) {
+    if (addr == 0x10000000u ||
+        (gradius_movie_active && ((addr >= 0x10002000u && addr < 0x10002040u) ||
+                                  (addr >= 0x1000b000u && addr < 0x1000b800u)))) {
         advance_realtime_timers(mem);
     }
     switch (width) {
@@ -317,7 +320,7 @@ static void remember_module(const uint8_t *image, size_t size, int32_t id) {
         if (bytes && bytes < length - 26) iop_module_ids.emplace(std::string(name, bytes), id);
     }
 }
-static bool iop_booted, post_boot_cd_call, game_file_service;
+static bool post_boot_cd_call, game_file_service;
 static void boot_iop(PS2Runtime& runtime) {
     auto pvd = read_extent({16, 2048});
     DiscExtent root{little_word(pvd.data() + 158), little_word(pvd.data() + 166)};
@@ -524,7 +527,7 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
             std::memcpy(w, guest_ram() + src, std::min<size_t>(sizeof(w), request.send.size));
             uint32_t ret = 1;
             switch (w[3]) {
-                case 1: st_lsn = w[0]; ret = 1; break; // START
+                case 1: st_lsn = w[0]; gradius_movie_active = true; ret = 1; break; // START
                 case 2: { // READ
                     const uint32_t n = w[1];
                     const uint32_t ee_buf = w[2] & 0x1fffffffu;
@@ -547,7 +550,7 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
                     }
                     break;
                 }
-                case 3: ret = 1; break; // STOP
+                case 3: gradius_movie_active = false; ret = 1; break; // STOP
                 case 4: case 9: st_lsn = w[0]; ret = 1; break; // SEEK / SEEKF
                 case 5: st_bufmax = w[0] ? w[0] : 64; ret = 1; break; // INIT
                 case 6: ret = st_bufmax; break; // STAT
