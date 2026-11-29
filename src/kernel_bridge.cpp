@@ -48,6 +48,7 @@ extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
 }
 static bool iop_booted;
 bool gradius_movie_active;
+std::atomic<uint64_t> gradius_pad_state{0x7f7f7f7fffffull};
 static void advance_realtime_timers(PS2Memory& mem) {
     static auto last_tick = std::chrono::steady_clock::now();
     const auto now = std::chrono::steady_clock::now();
@@ -616,7 +617,49 @@ static void capture_display(GS& gs) {
 static Texture2D window_tex{};
 static uint32_t window_tex_w = 0, window_tex_h = 0;
 static std::vector<uint8_t> window_rgba;
+static void poll_pad_input() {
+    uint16_t btns = 0xFFFFu;
+    auto press = [&](unsigned bit, bool down) { if (down) btns &= static_cast<uint16_t>(~(1u << bit)); };
+    const bool gp = IsGamepadAvailable(0);
+    auto gbtn = [&](int b) { return gp && IsGamepadButtonDown(0, b); };
+    press(0, IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_TAB) || gbtn(GAMEPAD_BUTTON_MIDDLE_LEFT));   // Select
+    press(1, IsKeyDown(KEY_LEFT_CONTROL) || gbtn(GAMEPAD_BUTTON_LEFT_THUMB));                         // L3
+    press(2, IsKeyDown(KEY_RIGHT_CONTROL) || gbtn(GAMEPAD_BUTTON_RIGHT_THUMB));                       // R3
+    press(3, IsKeyDown(KEY_ENTER) || gbtn(GAMEPAD_BUTTON_MIDDLE_RIGHT));                              // Start
+    press(4, IsKeyDown(KEY_UP) || IsKeyDown(KEY_W) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_UP));             // Up
+    press(5, IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_RIGHT));       // Right
+    press(6, IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_DOWN));         // Down
+    press(7, IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_LEFT));         // Left
+    press(8, IsKeyDown(KEY_ONE) || gbtn(GAMEPAD_BUTTON_LEFT_TRIGGER_2));                              // L2
+    press(9, IsKeyDown(KEY_THREE) || gbtn(GAMEPAD_BUTTON_RIGHT_TRIGGER_2));                           // R2
+    press(10, IsKeyDown(KEY_Q) || gbtn(GAMEPAD_BUTTON_LEFT_TRIGGER_1));                               // L1
+    press(11, IsKeyDown(KEY_E) || gbtn(GAMEPAD_BUTTON_RIGHT_TRIGGER_1));                              // R1
+    press(12, IsKeyDown(KEY_V) || IsKeyDown(KEY_I) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_UP));            // Triangle
+    press(13, IsKeyDown(KEY_C) || IsKeyDown(KEY_L) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT));         // Circle
+    press(14, IsKeyDown(KEY_X) || IsKeyDown(KEY_K) || IsKeyDown(KEY_SPACE) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_DOWN)); // Cross
+    press(15, IsKeyDown(KEY_Z) || IsKeyDown(KEY_J) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_LEFT));          // Square
+    auto to_axis = [](float v) -> uint8_t {
+        const float c = std::max(-1.0f, std::min(1.0f, v));
+        return static_cast<uint8_t>(std::lround((c + 1.0f) * 127.5f));
+    };
+    uint8_t lx = 0x7Fu, ly = 0x7Fu, rx = 0x7Fu, ry = 0x7Fu;
+    if (gp) {
+        lx = to_axis(GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_X));
+        ly = to_axis(GetGamepadAxisMovement(0, GAMEPAD_AXIS_LEFT_Y));
+        rx = to_axis(GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_X));
+        ry = to_axis(GetGamepadAxisMovement(0, GAMEPAD_AXIS_RIGHT_Y));
+    }
+    if (IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A)) lx = 0x00u;
+    else if (IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D)) lx = 0xFFu;
+    if (IsKeyDown(KEY_UP) || IsKeyDown(KEY_W)) ly = 0x00u;
+    else if (IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S)) ly = 0xFFu;
+    const uint64_t packed = static_cast<uint64_t>(btns) |
+                            (static_cast<uint64_t>(rx) << 16) | (static_cast<uint64_t>(ry) << 24) |
+                            (static_cast<uint64_t>(lx) << 32) | (static_cast<uint64_t>(ly) << 40);
+    gradius_pad_state.store(packed, std::memory_order_release);
+}
 static void pump_window(PS2Runtime& runtime) {
+    poll_pad_input();
     runtime.gs().latchHostPresentationFrame();
     uint32_t w = 0, h = 0;
     if (runtime.gs().copyLatchedHostPresentationFrame(window_rgba, w, h) &&
