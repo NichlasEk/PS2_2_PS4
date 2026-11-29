@@ -1,0 +1,8 @@
+/build/
+/private/
+/roms/
+/bios/
+*.[iI][sS][oO]
+*.[bB][iI][nN]
+*.[cC][hH][dD]
+*.[pP][kK][gG]
