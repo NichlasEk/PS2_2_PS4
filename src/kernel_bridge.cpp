@@ -495,6 +495,45 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
             std::memcpy(guest_ram() + dst, &id, sizeof(id));
             fprintf(stderr, "IOP module search %s -> %d\n", name, id);
             result.handled = true;
+        } else if (request.sid == 0x80000595u && request.function == 9u && request.send.size >= 16) {
+            static uint32_t st_lsn = 0, st_bufmax = 64, st_logs = 0;
+            const auto src = request.send.address & 0x1fffffffu;
+            const auto dst = request.receive.address & 0x1fffffffu;
+            uint32_t w[5]{};
+            std::memcpy(w, guest_ram() + src, std::min<size_t>(sizeof(w), request.send.size));
+            uint32_t ret = 1;
+            switch (w[3]) {
+                case 0: st_lsn = w[0]; ret = 1; break; // START
+                case 1: { // READ
+                    const uint32_t n = w[1];
+                    const uint32_t ee_buf = w[2] & 0x1fffffffu;
+                    if (n && ee_buf <= (32u << 20) && uint64_t(n) * 2048 <= (32u << 20) - ee_buf &&
+                        gradius_disc_read(st_lsn, n, guest_ram() + ee_buf)) {
+                        st_lsn += n;
+                        ret = n;
+                    } else {
+                        ret = 0;
+                    }
+                    break;
+                }
+                case 2: ret = 1; break; // STOP
+                case 3: case 8: st_lsn = w[0]; ret = 1; break; // SEEK / SEEKF
+                case 4: st_bufmax = w[0] ? w[0] : 64; ret = 1; break; // INIT
+                case 5: ret = st_bufmax; break; // STAT
+                case 6: case 7: ret = 1; break; // PAUSE / RESUME
+                default: ret = 0; break;
+            }
+            if (request.receive.size >= 4 && dst <= (32u << 20) - 4)
+                std::memcpy(guest_ram() + dst, &ret, 4);
+            if (request.receive.size >= 8 && dst <= (32u << 20) - 8) {
+                uint32_t zero = 0;
+                std::memcpy(guest_ram() + dst + 4, &zero, 4);
+            }
+            if (st_logs < 20) {
+                fprintf(stderr, "CD stream cmd=%u w0=%u w1=%u w2=%08x -> %u\n", w[3], w[0], w[1], w[2], ret);
+                ++st_logs;
+            }
+            result.handled = true;
         } else {
             result = PS2IopTransport::handleRpc(&runtime, guest_ram(), ctx, request);
         }
