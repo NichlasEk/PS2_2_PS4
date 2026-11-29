@@ -40,3 +40,9 @@ For the branch control, the test set Timer 3 mode bit 8 using the runtime MMIO w
 ## Relocated lookup callback
 
 Ran the Linux kernel probe from the US disc. The callback at guest address 0x80076000 scans up to six key/address pairs. Its first argument was 0xfc and it returned 0x80076440. The caller passed this result to SetSyscall. The probe verifies the relocated bytes, each argument and full sign-extended return value against the source ELF, then checks all six registrations in the runtime and guest memory. The timer routine restored its stack and returned to 0x0010a068. The separate timer-compare control reached the same caller with zero lookups and zero copies. The lookup callback uses the synchronous leaf-call bridge on Linux.
+
+## Timer 2 pools and interrupt registration
+
+The translated caller passes 2 in the JAL delay slot. The Linux probe uses a bounds-checked host memset binding for the pinned ELF's libc routine and executes the guest loops that build both free lists. The probe checks the list heads and every next pointer, including the null terminators, for 128 records of 64 bytes and 64 records of 16 bytes.
+
+Both Timer 3 starting conditions reach AddIntcHandler with cause 11 and guest handler 0x0010ac40. PS2Recomp returned ID 1 in each fresh process. The game stored it in RAM and reached 0x00109da0 with return address 0x0010a770. Interrupt delivery and Timer 2 register programming are still pending.

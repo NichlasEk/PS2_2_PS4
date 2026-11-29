@@ -91,6 +91,36 @@ static unsigned discover_table(void) {
 #include "search_caller.inc"
 }
 
+// libc memset is a host binding for this pinned guest ELF.
+static unsigned guest_memset(void) {
+    uint32_t dst = (uint32_t)r[4].low, size = (uint32_t)r[6].low;
+    if (dst > sizeof(ram) || size > sizeof(ram) - dst) abort();
+    memset(ram + dst, (unsigned char)r[5].low, size);
+    r[2].low = r[4].low;
+    return (unsigned)r[31].low;
+}
+static unsigned init_small_pool(void) {
+#include "init_small_pool.inc"
+}
+static unsigned add_irq(void) {
+    if (r[4].low != 11 || r[5].low != 0x10ac40 || r[6].low || r[7].low) abort();
+#include "add_irq.inc"
+}
+static unsigned call_timer2(void) {
+#include "call_timer2.inc"
+}
+static unsigned timer2_entry(void) {
+#include "timer2_entry.inc"
+}
+
+static void verify_pool(unsigned head, unsigned base, unsigned count, unsigned stride) {
+    if (read_guest(head, 4) != base) abort();
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned expected = i + 1 == count ? 0 : base + (i + 1) * stride;
+        if (read_guest(base + i * stride, 4) != expected) abort();
+    }
+}
+
 static unsigned call_timer(void) {
 #include "call_timer.inc"
 }
@@ -226,6 +256,14 @@ int main(void) {
     }
     fprintf(report, "Timer 3 mode=%03x copies=%u lookups=%u next_pc=%08x\n",
             timer_mode, copies, lookups, pc);
+    if (call_timer2() != 0x10a6a0 || r[4].low != 2) return 1;
+    pc = timer2_entry();
+    uint32_t irq = read_guest(0x3e8a50, 4);
+    if (pc != 0x109da0 || (int32_t)irq < 0 || irq != r[3].low ||
+        r[31].low != 0x10a770 || r[29].low != 0x1ffff90) return 1;
+    verify_pool(0x3e8a5c, 0x48bf40, 128, 64);
+    verify_pool(0x48e340, 0x48df40, 64, 16);
+    fprintf(report, "Timer 2 pools verified: entries=128+64 IRQ11 id=%u next_pc=%08x\n", irq, pc);
 #endif
     fflush(report);
 #ifdef STARTUP_PS4

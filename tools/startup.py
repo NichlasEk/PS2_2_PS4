@@ -105,14 +105,18 @@ def emit_block(elf, offset, base, start, end, output, *, calls=None, exits=(), s
     while pc < end:
         word = words[pc]
         op = word >> 26
-        if op in (4, 5, 20, 21):
+        rt = word >> 16 & 31
+        if op in (4, 5, 20, 21) or (op == 1 and rt in (0, 1, 3)):
             displacement = struct.unpack('<h', struct.pack('<H', word & 65535))[0]
             target = pc + 4 + 4 * displacement
             labels.add(target)
             cond = '==' if op in (4, 20) else '!='
             test = f'r[{word >> 21 & 31}].low {cond} r[{word >> 16 & 31}].low'
             delay = statement(words[pc + 4], pc + 4)
-            if op in (20, 21):
+            if op == 1:
+                sign_test = '<' if rt == 0 else '>='
+                test = f'(int64_t)r[{word >> 21 & 31}].low {sign_test} 0'
+            if op in (20, 21) or (op == 1 and rt == 3):
                 code[pc] = f'if ({test}) {{ {delay} goto pc_{target:x}; }}'
             else:
                 code[pc] = f'{{ int taken = {test}; {delay} if (taken) goto pc_{target:x}; }}'
@@ -222,6 +226,12 @@ def main():
                 emit_block(elf, offset, base, start, end, generated,
                            calls={0x109ef0: 'search_wrapper'}, syscall='search_syscall')
         for name, start, end, calls, exits in [
+            ('call_timer2', 0x10a068, 0x10a070, {}, (0x10a6a0,)),
+            ('timer2_entry', 0x10a6a0, 0x10a770,
+             {0x1196a4: 'guest_memset', 0x10b968: 'init_small_pool', 0x100a50: 'add_irq'},
+             (0x109da0, 0x10a7d4)),
+            ('init_small_pool', 0x10b968, 0x10b9b4, {}, ()),
+            ('add_irq', 0x100a50, 0x100a60, {}, ()),
             ('call_timer', 0x10a060, 0x10a068, {}, (0x10a528,)),
             ('timer_entry', 0x10a528, 0x10a5fc,
              {0x10a4c0: 'set_handler', 0x10a4d0: 'copy_wrapper', 0x100fe0: 'flush_cache',
