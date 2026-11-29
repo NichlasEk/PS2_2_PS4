@@ -721,6 +721,9 @@ static void pump_window(PS2Runtime& runtime) {
     static auto last_fallback_latch = std::chrono::steady_clock::now();
     static auto fps_window_start = std::chrono::steady_clock::now();
     static unsigned fps_frames = 0;
+    static double display_fps = 0.0;
+    static bool show_fps_overlay = true;
+    if (IsKeyPressed(KEY_F3)) show_fps_overlay = !show_fps_overlay;
     const auto now = std::chrono::steady_clock::now();
     bool new_frame = false;
     if (movie_gif) {
@@ -762,9 +765,9 @@ static void pump_window(PS2Runtime& runtime) {
     }
     const auto fps_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - fps_window_start).count();
     if (fps_ms >= 500) {
-        const double game_fps = (static_cast<double>(fps_frames) * 1000.0) / static_cast<double>(fps_ms);
+        display_fps = (static_cast<double>(fps_frames) * 1000.0) / static_cast<double>(fps_ms);
         char title[64];
-        std::snprintf(title, sizeof(title), "Gradius V - %.0f FPS", game_fps);
+        std::snprintf(title, sizeof(title), "Gradius V - %.0f FPS", display_fps);
         SetWindowTitle(title);
         fps_frames = 0;
         fps_window_start = now;
@@ -779,6 +782,13 @@ static void pump_window(PS2Runtime& runtime) {
         const float dh = static_cast<float>(window_tex_h) * scale;
         DrawTexturePro(window_tex, {0.0f, 0.0f, static_cast<float>(window_tex_w), static_cast<float>(window_tex_h)},
                        {(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh}, {0.0f, 0.0f}, 0.0f, WHITE);
+    }
+    if (show_fps_overlay) {
+        char fps_text[32];
+        std::snprintf(fps_text, sizeof(fps_text), "%2.0f FPS", display_fps);
+        const Color fps_col = display_fps >= 55.0 ? GREEN : (display_fps >= 30.0 ? YELLOW : RED);
+        DrawRectangle(10, 10, 96, 28, Color{0, 0, 0, 170});
+        DrawText(fps_text, 18, 14, 20, fps_col);
     }
     EndDrawing();
     if (WindowShouldClose()) runtime.eeScheduler().requestStop();
