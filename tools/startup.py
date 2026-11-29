@@ -145,6 +145,16 @@ def statement(word, addr):
         return f'r[{rd}] = guest_prot3w(r[{rt}]);'
     if op == 28 and word & 2047 == 0x4a9:  # POR
         return f'r[{rd}] = (Reg){{r[{rs}].low | r[{rt}].low, r[{rs}].high | r[{rt}].high}};'
+    if op == 28 and word & 2047 in (0x108, 0x188, 0x1c8, 0x1e8):  # PADDH, PCGTH, PMAXH, PMINH
+        mop = {0x108: 0, 0x188: 1, 0x1c8: 2, 0x1e8: 3}[word & 2047]
+        return f'r[{rd}] = mmi_half_op(r[{rs}], r[{rt}], {mop});'
+    if op == 28 and fn in (0x34, 0x36, 0x37):  # PSLLH, PSRLH, PSRAH
+        sop = {0x34: 0, 0x36: 1, 0x37: 2}[fn]
+        return f'r[{rd}] = mmi_shift_h(r[{rt}], {shift}, {sop});'
+    if op == 28 and word & 2047 in (0x688, 0x6a8):  # PEXTLB, PEXTUB
+        return f'r[{rd}] = mmi_pextb(r[{rs}], r[{rt}], {int((word & 2047) == 0x6a8)});'
+    if op == 28 and word & 2047 == 0x6c8:  # PPACB
+        return f'r[{rd}] = mmi_ppacb(r[{rs}], r[{rt}]);'
     if op == 28 and shift == 0 and fn in (0, 1):  # MADD, MADDU
         t = 'int64_t' if fn == 0 else 'uint64_t'
         cast = '(int64_t)(int32_t)' if fn == 0 else '(uint64_t)(uint32_t)'

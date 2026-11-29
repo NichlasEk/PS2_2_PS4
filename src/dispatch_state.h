@@ -46,6 +46,65 @@ static inline uint32_t guest_plzcw32(uint32_t x) {
     return count;
 }
 
+static inline Reg mmi_half_op(Reg rs, Reg rt, unsigned op) {
+    int16_t a[8], b[8], out[8];
+    memcpy(a, &rs, 16);
+    memcpy(b, &rt, 16);
+    for (unsigned i = 0; i < 8; ++i) {
+        switch (op) {
+        case 0: out[i] = (int16_t)((uint16_t)a[i] + (uint16_t)b[i]); break; // PADDH
+        case 1: out[i] = a[i] > b[i] ? (int16_t)-1 : 0; break;              // PCGTH
+        case 2: out[i] = a[i] > b[i] ? a[i] : b[i]; break;                  // PMAXH
+        case 3: out[i] = a[i] < b[i] ? a[i] : b[i]; break;                  // PMINH
+        default: out[i] = 0; break;
+        }
+    }
+    Reg res;
+    memcpy(&res, out, 16);
+    return res;
+}
+
+static inline Reg mmi_shift_h(Reg rt, unsigned sa, unsigned op) {
+    uint16_t u[8];
+    memcpy(u, &rt, 16);
+    unsigned s = sa & 15u;
+    for (unsigned i = 0; i < 8; ++i) {
+        if (op == 0) u[i] = (uint16_t)(u[i] << s);                   // PSLLH
+        else if (op == 1) u[i] = (uint16_t)(u[i] >> s);              // PSRLH
+        else u[i] = (uint16_t)((int16_t)u[i] >> s);                  // PSRAH
+    }
+    Reg res;
+    memcpy(&res, u, 16);
+    return res;
+}
+
+static inline Reg mmi_pextb(Reg rs, Reg rt, unsigned upper) {
+    uint8_t a[16], b[16], out[16];
+    memcpy(a, &rs, 16);
+    memcpy(b, &rt, 16);
+    unsigned base = upper ? 8u : 0u;
+    for (unsigned i = 0; i < 8; ++i) {
+        out[2 * i] = b[base + i];
+        out[2 * i + 1] = a[base + i];
+    }
+    Reg res;
+    memcpy(&res, out, 16);
+    return res;
+}
+
+static inline Reg mmi_ppacb(Reg rs, Reg rt) {
+    uint8_t a[16], b[16], out[16];
+    memcpy(a, &rs, 16);
+    memcpy(b, &rt, 16);
+    for (unsigned i = 0; i < 8; ++i) {
+        out[i] = b[2 * i];
+        out[8 + i] = a[2 * i];
+    }
+    Reg res;
+    memcpy(&res, out, 16);
+    return res;
+}
+
 static inline Reg guest_qfsrv(Reg rs, Reg rt, unsigned shift) {
     unsigned s = shift & 127u;
     if (s == 0) return rt;
