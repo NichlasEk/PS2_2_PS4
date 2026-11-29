@@ -46,16 +46,25 @@ extern "C" void write_fbrst(unsigned value) {
 extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
     kernel().memory().write128(addr, _mm_set_epi64x(high, low));
 }
+static void advance_realtime_timers(PS2Memory& mem) {
+    static auto last_tick = std::chrono::steady_clock::now();
+    const auto now = std::chrono::steady_clock::now();
+    const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_tick).count();
+    if (us >= 50) {
+        last_tick = now;
+        const uint32_t mask = mem.advanceEeTimers(static_cast<uint64_t>(us) * 295ull);
+        for (uint32_t i = 0; i < 4u; ++i) {
+            if (mask & (1u << i))
+                kernel().eeScheduler().dispatchIrq(false, 9u + i);
+        }
+    }
+}
 extern "C" uint64_t read_device(unsigned addr, unsigned width) {
     auto& mem = kernel().memory();
-    if (addr == 0x10000000u && width == 4) {
-        static auto last_t0 = std::chrono::steady_clock::now();
-        const auto now = std::chrono::steady_clock::now();
-        const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now - last_t0).count();
-        if (us >= 50) {
-            last_t0 = now;
-            mem.advanceEeTimers(static_cast<uint64_t>(us) * 295ull);
-        }
+    if (addr == 0x10000000u || addr == 0x10000800u ||
+        (addr >= 0x10002000u && addr < 0x10002040u) ||
+        (addr >= 0x1000b000u && addr < 0x1000b800u)) {
+        advance_realtime_timers(mem);
     }
     switch (width) {
         case 1: return mem.read8(addr);
@@ -596,6 +605,10 @@ static void capture_display(GS& gs) {
     output.close();
     if (!output) throw std::runtime_error("Could not save GS display image");
     fprintf(stderr, "GS display %ux%u pixels differing from first=%zu\n", width, height, changed);
+    const auto& gsr = kernel().memory().gs();
+    fprintf(stderr, "GS regs pmode=%016llx dispfb1=%016llx dispfb2=%016llx display1=%016llx display2=%016llx\n",
+            (unsigned long long)gsr.pmode, (unsigned long long)gsr.dispfb1, (unsigned long long)gsr.dispfb2,
+            (unsigned long long)gsr.display1, (unsigned long long)gsr.display2);
 }
 static Texture2D window_tex{};
 static uint32_t window_tex_w = 0, window_tex_h = 0;
@@ -606,6 +619,18 @@ static void pump_window(PS2Runtime& runtime) {
     if (runtime.gs().copyLatchedHostPresentationFrame(window_rgba, w, h) &&
         w && h && window_rgba.size() == uint64_t(w) * h * 4) {
         for (size_t i = 3; i < window_rgba.size(); i += 4) window_rgba[i] = 255;
+        if (runtime.memory().gifCopyCount() > 145) {
+            static uint64_t last_gif_log = 0;
+            const uint64_t gc = runtime.memory().gifCopyCount();
+            if (gc != last_gif_log) {
+                last_gif_log = gc;
+                size_t nonblack = 0;
+                for (size_t i = 0; i < window_rgba.size(); i += 4)
+                    if (window_rgba[i] || window_rgba[i + 1] || window_rgba[i + 2]) ++nonblack;
+                fprintf(stderr, "MOVIE frame gif=%llu %ux%u nonblack=%zu\n",
+                        (unsigned long long)gc, w, h, nonblack);
+            }
+        }
         if (w != window_tex_w || h != window_tex_h) {
             if (window_tex.id) UnloadTexture(window_tex);
             Image img{window_rgba.data(), static_cast<int>(w), static_cast<int>(h), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
@@ -648,11 +673,13 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         if (blocks_executed - last_main_block < 512) last_main = now;
         inactive = now - last_main >= std::chrono::seconds(5);
     }
-    if ((blocks_executed / 1000000) != (prev_blocks / 1000000))
+    if ((blocks_executed / 1000000) != (prev_blocks / 1000000)) {
+        auto& mem = runtime->memory();
         fprintf(stderr, "EE progress blocks=%u pc=%08x ra=%08x gif=%llu dma=%llu\n",
                 blocks_executed, ctx->pc, getRegU32(ctx, 31),
-                (unsigned long long)runtime->memory().gifCopyCount(),
-                (unsigned long long)runtime->memory().dmaStartCount());
+                (unsigned long long)mem.gifCopyCount(),
+                (unsigned long long)mem.dmaStartCount());
+    }
     if (syscall_pc) {
         if (!quiet_mode())
             fprintf(stderr, "EE tid=%d syscall=%x at %08x\n", runtime->eeScheduler().currentThreadId(),
@@ -791,7 +818,41 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         CloseWindow();
         std::exit(0);
     } else {
+        std::atomic<bool> wd_done{false};
+        std::thread wd_thread;
+        if (std::getenv("GRADIUS_WATCHDOG") && *std::getenv("GRADIUS_WATCHDOG") != '0') {
+            wd_thread = std::thread([&]() {
+                unsigned last_b = 0, stuck = 0;
+                while (!wd_done.load(std::memory_order_acquire)) {
+                    std::this_thread::sleep_for(std::chrono::seconds(1));
+                    const unsigned cur = blocks_executed;
+                    if (cur >= 58000000u && cur == last_b) {
+                        if (++stuck >= 4) {
+                            auto snap = scheduler.snapshot();
+                            auto& mem = runtime.memory();
+                            fprintf(stderr, "WATCHDOG STALL blocks=%u running=%d vsync=%llu ipu_ctrl=%08x d3=%08x/%u d4=%08x/%u d2=%08x/%u\n",
+                                    cur, snap.runningThreadId, (unsigned long long)scheduler.currentVSyncTick(),
+                                    mem.read32(0x10002010u), mem.read32(0x1000b000u), mem.read32(0x1000b020u),
+                                    mem.read32(0x1000b400u), mem.read32(0x1000b420u),
+                                    mem.read32(0x1000a000u), mem.read32(0x1000a020u));
+                            for (const auto& t : snap.threads) {
+                                fprintf(stderr, "  tid=%d prio=%d status=%d wait=%d waitId=%d pc=%08x ra=%08x inv=%u\n",
+                                        t.id, t.currentPriority, (int)t.status, (int)t.waitReason, t.waitId, t.pc, t.ra, t.invocationDepth);
+                            }
+                            capture_display(runtime.gs());
+                            scheduler.requestStop();
+                            break;
+                        }
+                    } else {
+                        last_b = cur;
+                        stuck = 0;
+                    }
+                }
+            });
+        }
         scheduler.run();
+        wd_done.store(true, std::memory_order_release);
+        if (wd_thread.joinable()) wd_thread.join();
     }
     if (!resumed_main || !worker_ran || !worker_waited || !sif_dma_called || !cd_initialized || !reset_requested || !post_boot_cd_call || !game_file_service)
         throw std::runtime_error("Missing worker, disc init or post-reboot RPC service");
