@@ -53,6 +53,8 @@ def statement(word, addr):
         return f'r[{rt}].low = sx32((uint32_t)read_guest({ea}, 4));'
     if op == 55:
         return f'r[{rt}].low = read_guest({ea}, 8);'
+    if op == 0 and word & 63 == 2:
+        return f'r[{word >> 11 & 31}].low = sx32((uint32_t)r[{rt}].low >> {word >> 6 & 31});'
     if op == 0 and word & 63 == 45:
         return f'r[{word >> 11 & 31}].low = r[{rs}].low + r[{rt}].low;'
     if op == 0 and word & 63 == 43:
@@ -91,7 +93,7 @@ def emit_kernel_calls(elf, offset, base, pc, output):
     raise ValueError('Kernel init exceeded probe instruction bound')
 
 
-def emit_search(elf, offset, base, start, end, output):
+def emit_block(elf, offset, base, start, end, output, *, calls=None, exits=(), syscall="runtime_syscall"):
     """Translate one bounded function, including R5900 branch-likely delay slots."""
     words = {pc: struct.unpack_from('<I', elf, offset + pc - base)[0]
              for pc in range(start, end, 4)}
@@ -114,23 +116,31 @@ def emit_search(elf, offset, base, start, end, output):
                 code[pc] = f'{{ int taken = {test}; {delay} if (taken) goto pc_{target:x}; }}'
         elif op == 3:
             target = ((pc + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
-            if target != 0x109ef0:
-                raise ValueError(f'Unexpected search call at {pc:#x}')
             delay = statement(words[pc + 4], pc + 4)
-            code[pc] = f'r[31].low = 0x{pc+8:x}; {delay} if (search_wrapper() != 0x{pc+8:x}) abort();'
+            link = f'r[31].low = 0x{pc+8:x}; {delay}'
+            if target in exits:
+                code[pc] = f'{link} return 0x{target:x};'
+            elif calls and target in calls:
+                code[pc] = f'{link} if ({calls[target]}() != 0x{pc+8:x}) abort();'
+            else:
+                raise ValueError(f'Unexpected guest call at {pc:#x}')
         elif word == 0x03e00008:
             delay = statement(words[pc + 4], pc + 4)
             code[pc] = f'{{ unsigned ret = (unsigned)r[31].low; {delay} return ret; }}'
         else:
             if word == 12:
-                code[pc] = f'search_syscall(0x{pc:x}, r, ram);'
+                code[pc] = f'{syscall}(0x{pc:x}, r, ram);'
             else:
                 code[pc] = statement(word, pc)
             pc += 4
             continue
         pc += 8
+    if end in exits:
+        code[end] = f'return 0x{end:x};'
+    for target in labels.intersection(exits):
+        code[target] = f'return 0x{target:x};'
     if labels - code.keys():
-        raise ValueError('Search branch outside translated block')
+        raise ValueError('Branch outside translated block')
     for pc, line in code.items():
         if pc in labels:
             print(f'pc_{pc:x}:', file=output)
@@ -207,7 +217,23 @@ def main():
                                  ('wrapper', 0x109ef0, 0x109f00),
                                  ('caller', 0x109f84, 0x10a034)]:
             with (build/f'search_{name}.inc').open('w') as generated:
-                emit_search(elf, offset, base, start, end, generated)
+                emit_block(elf, offset, base, start, end, generated,
+                           calls={0x109ef0: 'search_wrapper'}, syscall='search_syscall')
+        for name, start, end, calls, exits in [
+            ('call_timer', 0x10a060, 0x10a068, {}, (0x10a528,)),
+            ('timer_entry', 0x10a528, 0x10a5c8,
+             {0x10a4c0: 'set_handler', 0x10a4d0: 'copy_wrapper', 0x100fe0: 'flush_cache'},
+             (0x10a518, 0x10a5e8)),
+            ('flush_cache', 0x100fe0, 0x100ff0, {}, ()),
+            ('set_handler', 0x10a4c0, 0x10a4d0, {}, ()),
+            ('copy_wrapper', 0x10a4d0, 0x10a4e0, {}, ()),
+            ('copy_handler', 0x10a4e0, 0x10a518, {}, ()),
+            ('timer_return', 0x10a5e8, 0x10a5fc, {}, ()),
+        ]:
+            with (build/f'{name}.inc').open('w') as generated:
+                syscall = 'copy_syscall' if name == 'copy_wrapper' else 'runtime_syscall'
+                emit_block(elf, offset, base, start, end, generated,
+                           calls=calls, exits=exits, syscall=syscall)
     exe = build/'startup-host'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
                     '-I', str(build), str(ROOT/'src/startup_probe.c'), '-o', str(exe)], check=True)

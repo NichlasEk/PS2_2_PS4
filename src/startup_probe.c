@@ -32,8 +32,17 @@ static unsigned heap_setup(void) {
 #include "startup_heap.inc"
 }
 
+extern unsigned read_timer_mode(void);
+extern void set_timer_compare_for_test(void);
+static unsigned timer_reads, timer_mode;
+
 static uint64_t read_guest(uint32_t addr, unsigned width) {
     uint64_t value = 0;
+    if (addr == 0x10001810 && width == 4) {
+        ++timer_reads;
+        timer_mode = read_timer_mode();
+        return timer_mode;
+    }
     if (addr >= 0x80000000u && addr < 0x82000000u) addr -= 0x80000000u;
     if (addr > sizeof(ram) - width || addr % width) abort();
     memcpy(&value, ram + addr, width);
@@ -41,6 +50,7 @@ static uint64_t read_guest(uint32_t addr, unsigned width) {
 }
 
 static void write_guest(uint32_t addr, unsigned width, uint64_t value) {
+    if (addr >= 0x80000000u && addr < 0x82000000u) addr -= 0x80000000u;
     if (addr > sizeof(ram) - width || addr % width) abort();
     memcpy(ram + addr, &value, width);
 }
@@ -55,19 +65,22 @@ static unsigned search_handler(void) {
 
 static unsigned matches[2], searches;
 
-// The search handler is a leaf. Run it synchronously in its own register
-// context and return only v0, as the EE syscall override completion does.
-static void search_syscall(unsigned pc, void *regs, unsigned char *memory) {
-    if (pc != 0x109ef4 || regs != r || memory != ram || searches >= 2 ||
-        registered_handler((unsigned)r[3].low) != 0x109eb0) abort();
+// These bounded leaf callbacks return only v0 to their caller.
+static void run_leaf(unsigned (*handler)(void)) {
     Reg saved[32];
     memcpy(saved, r, sizeof(r));
     r[31].low = 0;
-    if (search_handler() != 0) abort();
+    if (handler() != 0) abort();
     Reg result = r[2];
     memcpy(r, saved, sizeof(r));
     r[2] = result;
-    matches[searches++] = (unsigned)result.low;
+}
+
+static void search_syscall(unsigned pc, void *regs, unsigned char *memory) {
+    if (pc != 0x109ef4 || regs != r || memory != ram || searches >= 2 ||
+        registered_handler((unsigned)r[3].low) != 0x109eb0) abort();
+    run_leaf(search_handler);
+    matches[searches++] = (unsigned)r[2].low;
 }
 
 static unsigned search_wrapper(void) {
@@ -76,6 +89,35 @@ static unsigned search_wrapper(void) {
 
 static unsigned discover_table(void) {
 #include "search_caller.inc"
+}
+
+static unsigned call_timer(void) {
+#include "call_timer.inc"
+}
+static unsigned set_handler(void) {
+#include "set_handler.inc"
+}
+static unsigned copy_handler(void) {
+#include "copy_handler.inc"
+}
+static unsigned copies;
+static void copy_syscall(unsigned pc, void *regs, unsigned char *memory) {
+    if (pc != 0x10a4d4 || regs != r || memory != ram || copies >= 2 ||
+        (unsigned)r[3].low != 0x5a || registered_handler(0x5a) != 0x10a4e0) abort();
+    ++copies;
+    run_leaf(copy_handler);
+}
+static unsigned copy_wrapper(void) {
+#include "copy_wrapper.inc"
+}
+static unsigned flush_cache(void) {
+#include "flush_cache.inc"
+}
+static unsigned timer_entry(void) {
+#include "timer_entry.inc"
+}
+static unsigned timer_return(void) {
+#include "timer_return.inc"
 }
 #endif
 
@@ -115,7 +157,8 @@ int main(void) {
 #ifdef PS2RECOMP_KERNEL
     // The entry block only writes its clear range. Supply the initialized ELF
     // bytes now, preserving the marker-based control above and the cleared RAM.
-    if (argc != 2) return 1;
+    int compare_test = argc == 3 && strcmp(argv[2], "--timer-compare") == 0;
+    if (argc != 2 && !compare_test) return 1;
     FILE *image = fopen(argv[1], "rb");
     size_t initialized = begin - 0x100000;
     if (!image || fread(ram + 0x100000, 1, initialized, image) != initialized ||
@@ -145,6 +188,19 @@ int main(void) {
         matches[1] != table + 4*0x5a) return 1;
     fprintf(report, "Guest search verified: matches=%08x,%08x table=%08x return=%08x\n",
             matches[0], matches[1], table, pc);
+    if (compare_test) set_timer_compare_for_test();
+    if (call_timer() != 0x10a528) return 1;
+    pc = timer_entry();
+    if (timer_reads != 1 || timer_mode != (compare_test ? 0x100u : 0u)) return 1;
+    if (compare_test) {
+        if (copies != 0 || pc != 0x10a5e8 || timer_return() != 0x10a068 || r[29].low != 0x1fffff0 ||
+            registered_handler(0x5a) != 0x109e78) return 1;
+        pc = 0x10a068;
+    } else if (copies != 2 || pc != 0x10a518 || r[4].low != 0xfc || r[31].low != 0x10a5c8 ||
+               registered_handler(0x5b) != 0x80076000 || registered_handler(0x5a) != 0x10a4e0 ||
+               memcmp(ram + 0x76000, ram + 0x3e82a0, 0x740) ||
+               memcmp(ram + 0x82000, ram + 0x3e89e0, 0x28)) return 1;
+    fprintf(report, "Timer 3 mode=%03x copies=%u next_pc=%08x\n", timer_mode, copies, pc);
 #endif
     fflush(report);
 #ifdef STARTUP_PS4

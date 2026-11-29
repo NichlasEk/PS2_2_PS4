@@ -30,3 +30,9 @@ The guest made two CreateSema calls and stored distinct positive IDs (1 and 2) a
 The Linux probe now runs the caller and registered search handler translated from the verified ELF. PS2Recomp initializes the guest kernel memory layout. The probe invokes the leaf callback synchronously using its registered address and transfers v0 back to the caller. Scheduler-driven callback delivery is still untested.
 
 The two searches returned 0x8001218c and 0x800120e8. The guest subtracted the respective slot offsets, found that both addresses mapped to the same table, and wrote 0x80011f80 at 0x003e7ab8. The probe checks those values, the restored stack pointer and the return PC 0x0010a060. The next direct call targets 0x0010a528, which tests bit 8 of the emulated hardware register at 0x10001810.
+
+## Timer 3 startup decision
+
+Two independent Linux runs executed the guest load at 0x0010a544 through PS2Recomp's timer MMIO model. Fresh Timer 3 mode was zero. The guest registered its copy callback, copied 1,856 and 40 bytes into EE RAM, issued two FlushCache calls and registered the relocated guest routine. The probe compares both destinations with the ELF data and checks the runtime registration. The stop at 0x0010a518 is the wrapper immediately before the first call to the relocated handler. Its argument is 0xfc. PS2Recomp acknowledges FlushCache without modeling cache contents.
+
+For the branch control, the test set Timer 3 mode bit 8 using the runtime MMIO write path. The guest read 0x100, skipped both copies and returned to 0x0010a068 with its stack restored. This second case is a controlled initial condition. The Linux probes still invoke leaf callbacks synchronously. The independent OpenOrbis entry probe also rebuilt.

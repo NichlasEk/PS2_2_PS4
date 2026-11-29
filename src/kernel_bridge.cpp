@@ -30,3 +30,11 @@ extern "C" void runtime_syscall(unsigned pc, void *registers, unsigned char *mem
         throw std::runtime_error("Unexpected configured guest heap");
     std::memcpy(registers, cpu.r, sizeof(cpu.r));
 }
+
+extern "C" unsigned read_timer_mode() {
+    return kernel().memory().read32(0x10001810u);
+}
+
+extern "C" void set_timer_compare_for_test() {
+    kernel().memory().write32(0x10001810u, 1u << 8);
+}
