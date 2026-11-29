@@ -42,7 +42,21 @@ function(add_gradius_probe)
     get_target_property(runtime_sources ps2_runtime SOURCES)
     list(REMOVE_ITEM runtime_sources "src/lib/ps2_audio_stream.cpp")
     set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources};${local_audio}")
-    target_include_directories(ps2_runtime PRIVATE "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib")
+    # Bitmask-accelerated VU1 pipeline + unity build so execUpper/execLower inline normalizeOperand & queue* helpers.
+    set(vu1_core_src "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu/ps2_vu1_core.cpp")
+    set(local_vu1_core "${CMAKE_BINARY_DIR}/GradiusVu1Core.cpp")
+    set(vu1_patch "${root}/tools/vu1_core_fast.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${vu1_patch}")
+    execute_process(COMMAND patch --silent --output "${local_vu1_core}" "${vu1_core_src}" "${vu1_patch}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+    set(local_vu1_unity "${CMAKE_BINARY_DIR}/GradiusVu1Unity.cpp")
+    file(WRITE "${local_vu1_unity}"
+         "#include \"${local_vu1_core}\"\n#include \"${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu/ps2_vu1_upper.cpp\"\n#include \"${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu/ps2_vu1_lower.cpp\"\n")
+    get_target_property(runtime_sources ps2_runtime SOURCES)
+    list(REMOVE_ITEM runtime_sources "src/lib/vu/ps2_vu1_core.cpp" "src/lib/vu/ps2_vu1_upper.cpp" "src/lib/vu/ps2_vu1_lower.cpp")
+    set_property(TARGET ps2_runtime PROPERTY SOURCES "${runtime_sources};${local_vu1_unity}")
+    target_include_directories(ps2_runtime PRIVATE "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib" "${CMAKE_SOURCE_DIR}/ps2xRuntime/src/lib/vu")
+    target_compile_options(ps2_runtime PRIVATE -fno-math-errno -fno-trapping-math)
     # The upstream CDVD search uses synthetic LSNs from a host directory.
     # Supply the mounted disc to both search and read, preserving IOP callbacks.
     get_target_property(iop_sources ps2_iop SOURCES)
@@ -55,6 +69,16 @@ function(add_gradius_probe)
                     COMMAND_ERROR_IS_FATAL ANY)
     list(REMOVE_ITEM iop_sources "${cdvd_rel}")
     set_property(TARGET ps2_iop PROPERTY SOURCES "${iop_sources};${local_cdvd}")
+    # Support ioman open/close/read/lseek on cdrom0: for igAudio2 BGM streaming.
+    get_target_property(iop_sources ps2_iop SOURCES)
+    set(ioman_rel "src/emulator/imports/iop_ioman.cpp")
+    set(local_ioman "${CMAKE_BINARY_DIR}/GradiusIoman.cpp")
+    set(ioman_patch "${root}/tools/iop_ioman.patch")
+    set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${ioman_patch}")
+    execute_process(COMMAND patch --silent --output "${local_ioman}" "${iop_base}/${ioman_rel}" "${ioman_patch}"
+                    COMMAND_ERROR_IS_FATAL ANY)
+    list(REMOVE_ITEM iop_sources "${ioman_rel}")
+    set_property(TARGET ps2_iop PROPERTY SOURCES "${iop_sources};${local_ioman}")
     # PADMAN uses vblank ordinals 8 and 9 to schedule controller transfers.
     get_target_property(iop_sources ps2_iop SOURCES)
     set(emulator_rel "src/emulator/iop_emulator.cpp")

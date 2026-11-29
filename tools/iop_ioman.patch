@@ -1,0 +1,140 @@
+--- a/iop_ioman.cpp
++++ b/iop_ioman.cpp
+@@ -5,6 +5,26 @@
+ #include "../services/iop_rpc.h"
+ 
+ #include <algorithm>
++#include <array>
++#include <cstdio>
++#include <cstring>
++#include <string_view>
++#include <vector>
++
++extern bool gradius_disc_lookup(std::string_view path, uint8_t (&record)[32]);
++extern bool gradius_disc_read(uint32_t lsn, uint32_t count, uint8_t *data);
++
++namespace
++{
++    struct GradiusIomanFile
++    {
++        bool used = false;
++        uint32_t lsn = 0u;
++        uint32_t size = 0u;
++        uint32_t pos = 0u;
++    };
++    std::array<GradiusIomanFile, 32u> g_gradiusIomanFiles{};
++}
+ 
+ namespace ps2x::iop::detail
+ {
+@@ -16,6 +36,7 @@
+     void IopIoman::reset()
+     {
+         m_devices.clear();
++        g_gradiusIomanFiles = {};
+     }
+ 
+     bool IopIoman::dispatchImport(uint16_t ordinal, IopCpuState &cpu, IopGuestExecutor &executor)
+@@ -29,6 +50,102 @@
+ 
+         switch (ordinal)
+         {
++        case 4: // open(const char *name, int mode)
++        {
++            const std::string name = m_memory.readString(a0, 256u);
++            uint8_t rec[32]{};
++            bool ok = !name.empty() && gradius_disc_lookup(name, rec);
++            if (!ok && !name.empty() && name.find(';') == std::string::npos)
++                ok = gradius_disc_lookup(name + ";1", rec);
++            if (!ok)
++            {
++                std::fprintf(stderr, "IOMAN open FAILED %s\n", name.c_str());
++                setV0(0xFFFFFFFEu); // -ENOENT
++                return true;
++            }
++            uint32_t lsn = 0u, size = 0u;
++            std::memcpy(&lsn, rec, 4u);
++            std::memcpy(&size, rec + 4u, 4u);
++            for (size_t i = 0; i < g_gradiusIomanFiles.size(); ++i)
++            {
++                if (!g_gradiusIomanFiles[i].used)
++                {
++                    g_gradiusIomanFiles[i] = {true, lsn, size, 0u};
++                    const uint32_t fd = static_cast<uint32_t>(i + 1u);
++                    std::fprintf(stderr, "IOMAN open %s -> fd=%u lsn=%u size=%u\n", name.c_str(), fd, lsn, size);
++                    setV0(fd);
++                    return true;
++                }
++            }
++            setV0(0xFFFFFFE8u); // -EMFILE
++            return true;
++        }
++        case 5: // close(int fd)
++        {
++            if (a0 == 0u || a0 > g_gradiusIomanFiles.size() || !g_gradiusIomanFiles[a0 - 1u].used)
++            {
++                setV0(0xFFFFFFF7u); // -EBADF
++                return true;
++            }
++            g_gradiusIomanFiles[a0 - 1u] = {};
++            setV0(0u);
++            return true;
++        }
++        case 6: // read(int fd, void *buf, int size)
++        {
++            const uint32_t bufAddr = cpu.gpr[5];
++            const int32_t reqSize = static_cast<int32_t>(cpu.gpr[6]);
++            if (a0 == 0u || a0 > g_gradiusIomanFiles.size() || !g_gradiusIomanFiles[a0 - 1u].used || reqSize < 0)
++            {
++                setV0(0xFFFFFFF7u);
++                return true;
++            }
++            auto &f = g_gradiusIomanFiles[a0 - 1u];
++            if (reqSize == 0 || f.pos >= f.size)
++            {
++                setV0(0u);
++                return true;
++            }
++            const uint32_t toRead = std::min<uint32_t>(static_cast<uint32_t>(reqSize), f.size - f.pos);
++            const uint32_t startSector = f.lsn + (f.pos / 2048u);
++            const uint32_t startOff = f.pos % 2048u;
++            const uint32_t sectorCount = (startOff + toRead + 2047u) / 2048u;
++            std::vector<uint8_t> tmp(static_cast<size_t>(sectorCount) * 2048u);
++            if (!gradius_disc_read(startSector, sectorCount, tmp.data()))
++            {
++                setV0(0xFFFFFFFBu); // -EIO
++                return true;
++            }
++            if (!m_memory.writeRam(bufAddr, tmp.data() + startOff, toRead))
++            {
++                setV0(0xFFFFFFF2u); // -EFAULT
++                return true;
++            }
++            f.pos += toRead;
++            setV0(toRead);
++            return true;
++        }
++        case 8: // lseek(int fd, int offset, int whence)
++        {
++            const int32_t offset = static_cast<int32_t>(cpu.gpr[5]);
++            const uint32_t whence = cpu.gpr[6];
++            if (a0 == 0u || a0 > g_gradiusIomanFiles.size() || !g_gradiusIomanFiles[a0 - 1u].used)
++            {
++                setV0(0xFFFFFFF7u);
++                return true;
++            }
++            auto &f = g_gradiusIomanFiles[a0 - 1u];
++            int64_t nextPos = static_cast<int64_t>(f.pos);
++            if (whence == 0u) nextPos = offset;
++            else if (whence == 1u) nextPos = static_cast<int64_t>(f.pos) + offset;
++            else if (whence == 2u) nextPos = static_cast<int64_t>(f.size) + offset;
++            else { setV0(0xFFFFFFEAu); return true; }
++            if (nextPos < 0) nextPos = 0;
++            if (nextPos > static_cast<int64_t>(f.size)) nextPos = static_cast<int64_t>(f.size);
++            f.pos = static_cast<uint32_t>(nextPos);
++            setV0(f.pos);
++            return true;
++        }
+         case 20: // AddDrv
+         {
+             if (a0 == 0u || m_devices.size() >= kMaxDevices)

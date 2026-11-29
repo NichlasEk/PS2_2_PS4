@@ -713,13 +713,42 @@ static void poll_pad_input() {
 static void pump_window(PS2Runtime& runtime) {
     poll_pad_input();
     // During playback the EE publishes after all six tiles have been submitted.
+    // During gameplay, only latch & upload when the game flips DISPFB or has new GS activity (throttled).
     const auto movie_gif = presented_movie_gif.load(std::memory_order_acquire);
     static uint64_t last_movie_gif = 0;
-    const bool new_frame = !movie_gif || movie_gif != last_movie_gif;
-    last_movie_gif = movie_gif;
+    static uint64_t last_dispfb = 0;
+    static uint64_t last_gs_activity = 0;
+    static auto last_fallback_latch = std::chrono::steady_clock::now();
+    static auto fps_window_start = std::chrono::steady_clock::now();
+    static unsigned fps_frames = 0;
+    const auto now = std::chrono::steady_clock::now();
+    bool new_frame = false;
+    if (movie_gif) {
+        new_frame = (movie_gif != last_movie_gif);
+        last_movie_gif = movie_gif;
+    } else {
+        last_movie_gif = 0;
+        const auto& gsr = runtime.memory().gs();
+        const uint64_t dispfb = gsr.dispfb1 ^ (gsr.dispfb2 * 0x9e3779b97f4a7c15ull);
+        const uint64_t gs_activity = runtime.memory().gsWriteCount() +
+                                     runtime.memory().gifCopyCount() +
+                                     runtime.gs().nativePackedGIFPacketCount();
+        if (dispfb != last_dispfb) {
+            last_dispfb = dispfb;
+            last_gs_activity = gs_activity;
+            last_fallback_latch = now;
+            new_frame = true;
+        } else if (gs_activity != last_gs_activity &&
+                   (now - last_fallback_latch) >= std::chrono::milliseconds(33)) {
+            last_gs_activity = gs_activity;
+            last_fallback_latch = now;
+            new_frame = true;
+        }
+    }
     uint32_t w = 0, h = 0;
     if (new_frame && copy_display(runtime.gs(), window_rgba, w, h) &&
         w && h && window_rgba.size() == uint64_t(w) * h * 4) {
+        ++fps_frames;
         for (size_t i = 3; i < window_rgba.size(); i += 4) window_rgba[i] = 255;
         if (w != window_tex_w || h != window_tex_h) {
             if (window_tex.id) UnloadTexture(window_tex);
@@ -730,6 +759,15 @@ static void pump_window(PS2Runtime& runtime) {
         } else {
             UpdateTexture(window_tex, window_rgba.data());
         }
+    }
+    const auto fps_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - fps_window_start).count();
+    if (fps_ms >= 500) {
+        const double game_fps = (static_cast<double>(fps_frames) * 1000.0) / static_cast<double>(fps_ms);
+        char title[64];
+        std::snprintf(title, sizeof(title), "Gradius V - %.0f FPS", game_fps);
+        SetWindowTitle(title);
+        fps_frames = 0;
+        fps_window_start = now;
     }
     BeginDrawing();
     ClearBackground(BLACK);
