@@ -14,6 +14,7 @@ enum { RAM_SIZE = 32u << 20 };
 #ifdef PS2RECOMP_KERNEL
 extern unsigned char *allocate_guest_memory(void);
 extern int mount_guest_disc(const char *path);
+extern void present_movie_frame(unsigned stack);
 extern uint64_t read_device(unsigned addr, unsigned width);
 extern void write_device(unsigned addr, unsigned width, uint64_t value);
 static unsigned char *ram;
@@ -263,9 +264,19 @@ unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, u
     unsigned count = 0;
     if (max_blocks == 0) max_blocks = 1;
     while (count < max_blocks) {
+        // The PCM callback's failure epilogue returns zero so demux retries the packet.
+        if (next == 0x3d00d4) r[2].low = 0;
         active_block = next;
         device_touched = 0;
         next = translated_block(next, syscall_pc, unknown_pc);
+        // The movie normally services SPU2 after drawing. While libmpeg is asking
+        // for more input, a full PCM ring must also service the guest audio consumer.
+        if (next == 0x3d00d4 && active_block == 0x3d0050) {
+            r[4].low = 0x4bb6c0;
+            r[31].low = next;
+            next = 0x3d0860;
+        }
+        if (next == 0x3cf8f4) present_movie_frame((unsigned)r[29].low);
         r[0] = (Reg){0, 0};
         ++count;
         if (*syscall_pc || *unknown_pc || !next || next == 0x101a60 || device_touched) break;

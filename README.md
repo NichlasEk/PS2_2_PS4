@@ -51,8 +51,14 @@ For a single run after building, use the executable directly.
 build/runtime/gradius_kernel build/kernel-image.bin /path/to/GRADIUS_V.iso
 ```
 
-The current Linux build runs in the terminal. `EE stopped` gives the guest program counter and the reason execution ended. The following line reports GS writes, GIF copies and DMA starts.
+To play the opening movie in a Wayland window with sound, run the following from the same directory. Enter is the keyboard binding for Start and skips the movie to the title screen.
 
-The Linux runner configures the display, resets VU1 and sends its first GIF transfer. The game reads its font from the disc through its own IOP file service. The startup test compares all 18,661 returned bytes with FONT16.IGB in the supplied image, then continues into the button and message assets. To capture the current GS display at the stopping point, set `GRADIUS_FRAME_PPM=build/display.ppm` when running the executable. The initial 640 × 448 capture after that transfer is black. The independent OpenOrbis probe still stops at the first syscall. Audio and physical PS4 execution remain untested.
+```sh
+GRADIUS_WINDOW=1 build/runtime/gradius_kernel build/kernel-image.bin /path/to/GRADIUS_V.iso
+```
+
+In terminal mode, `EE stopped` gives the guest program counter and the reason execution ended. The following line reports GS writes, GIF copies and DMA starts.
+
+The Linux runner configures the display, resets VU1 and sends its first GIF transfer. The game reads its font from the disc through its own IOP file service. The startup test compares all 18,661 returned bytes with FONT16.IGB in the supplied image, then continues into the button and message assets. To capture the displayed frame at the stopping point, set `GRADIUS_FRAME_PPM=build/display.ppm` when running the executable. The initial 640 × 448 capture after that transfer is black. The independent OpenOrbis probe still stops at the first syscall. The window and movie checks were performed on Linux. Physical PS4 execution remains untested.
 
 The companion [PS1_2_PS4 project](https://github.com/NichlasEk/PS1_2_PS4) contains the Little Ralph and Worms Armageddon ports.

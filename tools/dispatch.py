@@ -61,8 +61,9 @@ def generate(elf, offset, base, build, statement):
     if len(table) >= 3:
         pending.extend(table)
 
-    # Some indirect methods are leaves and have no stack frame.
-    for slot in range(0x471284, 0x486400, 4):
+    # Title scripts also embed isolated callback pointers among their operands
+    # (e.g. 0x408180 -> 0x2df680). These leaves need no stack-frame prologue.
+    for slot in range(0x3e0000, 0x486400, 4):
         target = word(slot)
         if base <= target < 0x471100 and target % 16 == 0:
             pending.append(target)

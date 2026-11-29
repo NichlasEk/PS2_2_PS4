@@ -10,6 +10,7 @@
 #include <fstream>
 #include <deque>
 #include <map>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 
@@ -48,6 +49,7 @@ extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
 }
 static bool iop_booted;
 bool gradius_movie_active;
+static std::atomic<uint64_t> presented_movie_gif{0};
 std::atomic<uint64_t> gradius_pad_state{0x7f7f7f7fffffull};
 static void advance_realtime_timers(PS2Memory& mem) {
     static auto last_tick = std::chrono::steady_clock::now();
@@ -80,6 +82,15 @@ extern "C" uint64_t read_device(unsigned addr, unsigned width) {
 }
 extern "C" void write_device(unsigned addr, unsigned width, uint64_t value) {
     auto& mem = kernel().memory();
+    if (gradius_movie_active &&
+        (addr == 0x10003010u || addr == 0x10009000u || addr == 0x1000a000u ||
+         addr == 0x10009030u || addr == 0x1000a030u)) {
+        static int mv_dma_log = 0;
+        if (mv_dma_log < 30) {
+            ++mv_dma_log;
+            fprintf(stderr, "MV WDEV #%d addr=%08x val=%08llx\n", mv_dma_log, addr, (unsigned long long)value);
+        }
+    }
     if (addr == 0x12001000u && (width == 4 || width == 8)) {
         constexpr uint64_t w1c = 0x1full;
         constexpr uint64_t ro = 0x2000ull;
@@ -103,7 +114,7 @@ extern "C" void write_device(unsigned addr, unsigned width, uint64_t value) {
         case 2: mem.write16(addr, value); break;
         case 4:
             mem.write32(addr, value);
-            kernel().drainCompletedDmacHandlers(mem.getRDRAM());
+            if (addr != 0x1000a000u) kernel().drainCompletedDmacHandlers(mem.getRDRAM());
             break;
         case 8:
             mem.write64(addr, value);
@@ -201,6 +212,46 @@ static bool windowed_mode() {
         return env && *env && *env != '0';
     }();
     return enabled;
+}
+static std::mutex movie_frame_mutex;
+static std::vector<uint8_t> movie_rgba;
+static uint32_t movie_width, movie_height;
+
+extern "C" void present_movie_frame(unsigned stack) {
+    static const bool capture = std::getenv("GRADIUS_FRAME_PPM") != nullptr;
+    if (!windowed_mode() && !capture) return;
+    auto& mem = kernel().memory();
+    const auto w = mem.read32(stack + 0x160), h = mem.read32(stack + 0x164);
+    if (!w || !h || w > 768 || h > 512) return;
+    const uint8_t* tiles[6];
+    for (unsigned i = 0; i < 6; ++i) {
+        const uint32_t addr = mem.read32(stack + 0x210 + 4 * i) & 0x1fffffffu;
+        if (!addr || addr > (32u << 20) - 256 * 256 * 4) return;
+        tiles[i] = guest_ram() + addr;
+    }
+    // The movie converter stores the top and bottom tile of each column together.
+    std::lock_guard lock(movie_frame_mutex);
+    movie_rgba.resize(size_t(w) * h * 4);
+    for (unsigned y = 0; y < h; ++y) {
+        for (unsigned x = 0; x < w; x += 256) {
+            const auto* row = tiles[2 * (x / 256) + y / 256] + (y % 256) * 256 * 4;
+            std::memcpy(movie_rgba.data() + (size_t(y) * w + x) * 4, row, std::min(256u, w - x) * 4);
+        }
+    }
+    movie_width = w;
+    movie_height = h;
+    presented_movie_gif.store(mem.gifCopyCount(), std::memory_order_release);
+}
+static bool copy_display(GS& gs, std::vector<uint8_t>& rgba, uint32_t& width, uint32_t& height) {
+    if (presented_movie_gif.load(std::memory_order_acquire)) {
+        std::lock_guard lock(movie_frame_mutex);
+        rgba = movie_rgba;
+        width = movie_width;
+        height = movie_height;
+        return true;
+    }
+    gs.latchHostPresentationFrame();
+    return gs.copyLatchedHostPresentationFrame(rgba, width, height);
 }
 static bool quiet_mode() {
     static const bool enabled = []() {
@@ -551,7 +602,11 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
                     }
                     break;
                 }
-                case 3: gradius_movie_active = false; ret = 1; break; // STOP
+                case 3: // STOP
+                    gradius_movie_active = false;
+                    presented_movie_gif.store(0, std::memory_order_release);
+                    ret = 1;
+                    break;
                 case 4: case 9: st_lsn = w[0]; ret = 1; break; // SEEK / SEEKF
                 case 5: st_bufmax = w[0] ? w[0] : 64; ret = 1; break; // INIT
                 case 6: ret = st_bufmax; break; // STAT
@@ -591,10 +646,9 @@ static void handle_sif_command(PS2Runtime& runtime, R5900Context *ctx, uint32_t 
 static void capture_display(GS& gs) {
     const char *path = std::getenv("GRADIUS_FRAME_PPM");
     if (!path || !*path) return;
-    gs.latchHostPresentationFrame();
     std::vector<uint8_t> rgba;
     uint32_t width = 0, height = 0;
-    if (!gs.copyLatchedHostPresentationFrame(rgba, width, height) ||
+    if (!copy_display(gs, rgba, width, height) ||
         !width || !height || rgba.size() != uint64_t(width) * height * 4) {
         fprintf(stderr, "GS has no display image at this stop\n");
         return;
@@ -608,7 +662,7 @@ static void capture_display(GS& gs) {
     }
     output.close();
     if (!output) throw std::runtime_error("Could not save GS display image");
-    fprintf(stderr, "GS display %ux%u pixels differing from first=%zu\n", width, height, changed);
+    fprintf(stderr, "Captured display %ux%u pixels differing from first=%zu\n", width, height, changed);
     const auto& gsr = kernel().memory().gs();
     fprintf(stderr, "GS regs pmode=%016llx dispfb1=%016llx dispfb2=%016llx display1=%016llx display2=%016llx\n",
             (unsigned long long)gsr.pmode, (unsigned long long)gsr.dispfb1, (unsigned long long)gsr.dispfb2,
@@ -660,23 +714,15 @@ static void poll_pad_input() {
 }
 static void pump_window(PS2Runtime& runtime) {
     poll_pad_input();
-    runtime.gs().latchHostPresentationFrame();
+    // During playback the EE publishes after all six tiles have been submitted.
+    const auto movie_gif = presented_movie_gif.load(std::memory_order_acquire);
+    static uint64_t last_movie_gif = 0;
+    const bool new_frame = !movie_gif || movie_gif != last_movie_gif;
+    last_movie_gif = movie_gif;
     uint32_t w = 0, h = 0;
-    if (runtime.gs().copyLatchedHostPresentationFrame(window_rgba, w, h) &&
+    if (new_frame && copy_display(runtime.gs(), window_rgba, w, h) &&
         w && h && window_rgba.size() == uint64_t(w) * h * 4) {
         for (size_t i = 3; i < window_rgba.size(); i += 4) window_rgba[i] = 255;
-        if (runtime.memory().gifCopyCount() > 145) {
-            static uint64_t last_gif_log = 0;
-            const uint64_t gc = runtime.memory().gifCopyCount();
-            if (gc != last_gif_log) {
-                last_gif_log = gc;
-                size_t nonblack = 0;
-                for (size_t i = 0; i < window_rgba.size(); i += 4)
-                    if (window_rgba[i] || window_rgba[i + 1] || window_rgba[i + 2]) ++nonblack;
-                fprintf(stderr, "MOVIE frame gif=%llu %ux%u nonblack=%zu\n",
-                        (unsigned long long)gc, w, h, nonblack);
-            }
-        }
         if (w != window_tex_w || h != window_tex_h) {
             if (window_tex.id) UnloadTexture(window_tex);
             Image img{window_rgba.data(), static_cast<int>(w), static_cast<int>(h), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};

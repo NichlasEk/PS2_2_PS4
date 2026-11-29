@@ -1,0 +1,102 @@
+--- iop_emulator.cpp
++++ iop_emulator.cpp
+@@ -19,6 +19,7 @@
+ #include "iop_emulator_const.h"
+ 
+ #include <algorithm>
++#include <array>
+ #include <functional>
+ #include <cctype>
+ #include <map>
+@@ -96,6 +97,14 @@
+             uint32_t gp = 0u;
+             uint32_t argument = 0u;
+         };
++
++        struct VblankHandler
++        {
++            uint32_t function, gp, argument;
++            int32_t priority;
++        };
++        std::array<std::vector<VblankHandler>, 2> vblankHandlers;
++        uint64_t nextVblank[2]{};
+ 
+         explicit Impl(IopHost &hostRef)
+             : host(hostRef),
+@@ -134,6 +143,9 @@
+             earliestDmaInterrupt = UINT64_MAX;
+             pendingGuestCallbacks.clear();
+             nextModuleId = 1;
++            vblankHandlers = {};
++            nextVblank[0] = kVblankPeriodCycles;
++            nextVblank[1] = kVblankEndPhaseCycles;
+             totalCycles = 0;
+             spu2Cycle = 0;
+             spu2Output.clear();
+@@ -369,6 +381,30 @@
+                            ? ImportDisposition::Handled
+                            : ImportDisposition::Missing;
+             }
++            if (iequals(call.library, "vblank") && (call.ordinal == 8 || call.ordinal == 9))
++            {
++                auto &handlers = vblankHandlers[a0 != 0];
++                const bool registering = call.ordinal == 8;
++                const uint32_t function = cpu.gpr[registering ? 6 : 5];
++                const auto found = std::find_if(handlers.begin(), handlers.end(),
++                    [function](const auto &h) { return h.function == function; });
++                if (registering && found == handlers.end())
++                {
++                    const auto priority = static_cast<int32_t>(cpu.gpr[5]);
++                    const auto position = std::find_if(handlers.begin(), handlers.end(),
++                        [priority](const auto &h) { return h.priority > priority; });
++                    handlers.insert(position, {function, cpu.gpr[28], cpu.gpr[7], priority});
++                    setV0(0);
++                }
++                else if (!registering && found != handlers.end())
++                {
++                    handlers.erase(found);
++                    setV0(0);
++                }
++                else
++                    setV0(registering ? -104 : -105);
++                return ImportDisposition::Handled;
++            }
+             if (iequals(call.library, "vblank") && vblank.dispatchImport(call.ordinal, cpu, totalCycles))
+                 return ImportDisposition::Handled;
+             if (iequals(call.library, "timrman") && timrman.dispatchImport(call.ordinal, cpu, totalCycles))
+@@ -618,7 +654,25 @@
+                     advanceSpu2();
+                     servicePendingDmaInterrupts();
+                     servicePendingGuestCallbacks();
++                    if (memory.interruptControl() && !callDepth)
++                    {
++                        for (unsigned phase = 0; phase < 2; ++phase)
++                        {
++                            if (totalCycles < nextVblank[phase])
++                                continue;
++                            nextVblank[phase] += (1 + (totalCycles - nextVblank[phase]) / kVblankPeriodCycles) * kVblankPeriodCycles;
++                            auto &handlers = vblankHandlers[phase];
++                            const auto snapshot = handlers;
++                            for (const auto &h : snapshot)
++                            {
++                                if (!callFunction(h.function, h.argument, 0, 0, 0, h.gp, 100000u))
++                                    std::erase_if(handlers, [&](const auto &entry) { return entry.function == h.function; });
++                            }
++                        }
++                    }
+                     timrman.serviceDue(totalCycles, *this);
++                    if (totalCycles >= target)
++                        break;
+                     IopThread *next = kernel.beginNextReady(totalCycles);
+                     if (!next)
+                     {
+@@ -627,6 +681,9 @@
+                             nextWake = std::min(nextWake, completionCycle);
+                         if (!pendingGuestCallbacks.empty())
+                             nextWake = std::min(nextWake, pendingGuestCallbacks.begin()->first);
++                        for (unsigned phase = 0; phase < 2; ++phase)
++                            if (!vblankHandlers[phase].empty() && nextVblank[phase] > totalCycles)
++                                nextWake = std::min(nextWake, nextVblank[phase]);
+                         nextWake = timrman.nextEventCycle(nextWake);
+                         // AutoDMA completions fall on SPU2 block boundaries; sleeping past them starves streams.
+                         nextWake = std::min(nextWake, spu2Cycle + static_cast<uint64_t>(memory.spu2FramesUntilBlock()) * IopSpu2::kCyclesPerSample);
