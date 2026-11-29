@@ -20,6 +20,17 @@ Reproduce the identification with Python 3.11 or newer:
 python3 tools/inspect_disc.py /path/to/GRADIUS_V.iso
 ```
 
-Current milestone: disc identification and ELF inspection. Host execution of the startup code and a PS4 build are pending.
+### Run the startup probe
+
+```sh
+python3 tools/startup.py /path/to/GRADIUS_V.iso
+bash tools/build_startup_ps4.sh /path/to/GRADIUS_V.iso
+```
+
+The first command verifies the ELF hash, translates the entry block into C under `build/`, compiles it and runs it on Linux. The second also produces `build/startup-ps4/app0/eboot.bin` with OpenOrbis.
+
+Both the Linux executable and the PS4 executable running in shadPS4 reached the first kernel call at guest PC `0x001001c8` with syscall number `0x3c` (SetupThread). The probe seeds guest memory with a marker and verifies that startup cleared exactly 234,368 bytes beginning at `0x00486400`. It also checks the call arguments. The PS4 executable writes its result to `/data/gradius-v-startup.log`.
+
+The probe stops before the kernel handles SetupThread. Thread and heap setup are the next milestones. Graphics, audio and physical PS4 execution remain untested.
 
 The companion [PS1_2_PS4 project](https://github.com/NichlasEk/PS1_2_PS4) contains the Little Ralph and Worms Armageddon ports.

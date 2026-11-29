@@ -1,0 +1,98 @@
+"""Translate the verified Gradius V entry block up to its first kernel call."""
+import argparse
+import hashlib
+from pathlib import Path
+import struct
+import subprocess
+
+from inspect_disc import Disc
+
+ROOT = Path(__file__).resolve().parents[1]
+ELF_HASH = '3ac1210c3679c95b459bd49ee8b837517b474ad2521594137a7e831dc4d75bcb'
+
+
+def translate(word, pc):
+    op = word >> 26
+    rs, rt, rd = (word >> 21) & 31, (word >> 16) & 31, (word >> 11) & 31
+    imm = word & 0xffff
+    signed = imm - 65536 if imm >= 32768 else imm
+    # Only emit forms observed in this startup. Reject other encodings.
+    if word & ~(31 << 11) == 0x70000428:
+        return f'r[{rd}] = (Reg){{0, 0}};'
+    special = {0: ';', 0x11: 'hi[0] = 0;', 0x70000011: 'hi[1] = 0;',
+               0x13: 'lo[0] = 0;', 0x70000013: 'lo[1] = 0;',
+               0x04190000: 'sa = 0;', 0x46010018: 'acc = f[0] + f[1];',
+               0x40f: 'atomic_thread_fence(memory_order_seq_cst);',
+               0x44c0f800: 'fcr_written = 0;', 12: f'return 0x{pc:x};'}
+    if word in special:
+        return special[word]
+    if word & ~(31 << 11) == 0x44800000:
+        return f'f[{rd}] = 0;'
+    if op == 15:
+        return f'r[{rt}].low = sx32(0x{imm << 16:x}u);'
+    if op == 9:
+        return f'r[{rt}].low = sx32((uint32_t)r[{rs}].low + (uint32_t)({signed}));'
+    if op in (12, 13):
+        operator = '&' if op == 12 else '|'
+        return f'r[{rt}].low = r[{rs}].low {operator} {imm}u;'
+    if op == 0 and word & 63 in (36, 37):
+        operator = '&' if word & 63 == 36 else '|'
+        return f'r[{rd}].low = r[{rs}].low {operator} r[{rt}].low;'
+    if op in (40, 31) and rt == 0:
+        return f'store_zero((uint32_t)r[{rs}].low + (uint32_t)({signed}), {1 if op == 40 else 16});'
+    raise ValueError(f'Unsupported instruction at {pc:#x}: {word:#010x}')
+
+
+def main():
+    args = argparse.ArgumentParser(description=__doc__)
+    args.add_argument('disc', type=Path)
+    image = args.parse_args().disc
+    with image.open('rb') as disc:
+        elf = Disc(disc).lookup('SLUS_207.12')
+    if hashlib.sha256(elf).hexdigest() != ELF_HASH:
+        raise SystemExit('Expected Gradius V US boot ELF')
+    entry, phoff = struct.unpack_from('<II', elf, 24)
+    kind, offset, base, _, length = struct.unpack_from('<5I', elf, phoff)
+    if kind != 1 or not base <= entry < base + length:
+        raise ValueError('Entry outside first load segment')
+    labels = set()
+    lines = {}
+    pc = entry
+    while pc < base + length:
+        word, = struct.unpack_from('<I', elf, offset + pc - base)
+        op = word >> 26
+        if op in (2, 4):
+            delay, = struct.unpack_from('<I', elf, offset + pc + 4 - base)
+            if delay:
+                raise ValueError(f'Expected nop delay slot at {pc+4:#x}')
+            if op == 4:
+                target = pc + 4 + 4 * struct.unpack('<h', struct.pack('<H', word & 65535))[0]
+                condition = f'if (r[{word >> 21 & 31}].low == r[{word >> 16 & 31}].low) '
+            else:
+                target = ((pc + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
+                condition = ''
+            labels.add(target)
+            lines[pc] = f'{condition}goto pc_{target:x};'
+            pc += 8
+        else:
+            lines[pc] = translate(word, pc)
+            if word == 12:
+                break
+            pc += 4
+    if word != 12 or labels - lines.keys():
+        raise ValueError('Startup block is incomplete')
+    build = ROOT/'build'
+    build.mkdir(exist_ok=True)
+    with (build/'startup.inc').open('w') as generated:
+        for address, line in lines.items():
+            if address in labels:
+                print(f'pc_{address:x}:', file=generated)
+            print('    ' + line, file=generated)
+    exe = build/'startup-host'
+    subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
+                    '-I', str(build), str(ROOT/'src/startup_probe.c'), '-o', str(exe)], check=True)
+    subprocess.run([exe], check=True, timeout=5)
+
+
+if __name__ == '__main__':
+    main()
