@@ -18,3 +18,9 @@ PS2Recomp's handler returns the stack pointer in v0. For this ELF the observed s
 Ran the pinned EERecomp analyzer via `tools/map_functions.py`. The 14,991-candidate CSV matched the earlier run byte for byte (SHA-256 `56aeeb4284559952b48d47ae35d2b430173308a89dbafd0c5dbcff678d6ccaa3`).
 
 Ran `tools/test_kernel.sh` against the verified US disc. Our translated entry block passes the guest integer registers and memory into PS2Recomp's numeric syscall dispatcher. The runtime returned a stack pointer of `0x02000000`, which the next translated guest instruction copied into sp. At `0x001001e4` the guest requested heap base `0x004bf780` with size `0xffffffff`. The probe checked the runtime's base and limit as well as the return register. It stopped before the function call at `0x001001e8`. This run exercised both handlers in one runtime instance on Linux.
+
+## First calls after SetupHeap
+
+Ran `bash tools/test_kernel.sh /path/to/GRADIUS_V.iso` on Linux. The generator follows direct guest calls and checks each translated return against the link register. Delay-slot stores execute before the transfer. Initialized bytes below the startup clear range come from the verified ELF, including the table of handler addresses.
+
+The guest made two CreateSema calls and stored distinct positive IDs (1 and 2) at 0x003e7ad0 and 0x003e7ad4. The next routine registered handlers for 0x83 and 0x5a. The probe checked both entries in PS2Recomp's guest-visible syscall table, the stack pointer and the return address at PC 0x00109f84. The following instructions prepare a search over the kernel address range starting at 0x80000000. Reproducing that search requires the kernel-memory view that the game expects. This milestone runs in the Linux kernel probe.

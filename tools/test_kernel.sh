@@ -9,4 +9,4 @@ cmake -S external/PS2Recomp -B build/runtime -G Ninja \
     -DPS2X_BUILD_STUDIO=OFF -DPS2X_ENABLE_DEBUG_UI=OFF -DPS2X_ENABLE_FFMPEG=OFF \
     -DPS2X_ENABLE_AGRESSIVE_LOGS=OFF
 cmake --build build/runtime --target gradius_kernel -j4
-build/runtime/gradius_kernel
+build/runtime/gradius_kernel build/kernel-image.bin

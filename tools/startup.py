@@ -43,6 +43,49 @@ def translate(word, pc):
     raise ValueError(f'Unsupported instruction at {pc:#x}: {word:#010x}')
 
 
+def emit_kernel_calls(elf, offset, base, pc, output):
+    """Follow direct calls up to the next init routine; check returns at runtime."""
+    def word_at(addr):
+        return struct.unpack_from('<I', elf, offset + addr - base)[0]
+
+    def statement(word, addr):
+        op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
+        disp = struct.unpack('<h', struct.pack('<H', word & 65535))[0]
+        ea = f'(uint32_t)r[{rs}].low + (uint32_t)({disp})'
+        if op in (43, 63):
+            return f'write_guest({ea}, {4 if op == 43 else 8}, r[{rt}].low);'
+        if op == 35:
+            return f'r[{rt}].low = sx32((uint32_t)read_guest({ea}, 4));'
+        if op == 55:
+            return f'r[{rt}].low = read_guest({ea}, 8);'
+        if op == 0 and word & 63 == 45:
+            return f'r[{word >> 11 & 31}].low = r[{rs}].low + r[{rt}].low;'
+        if word == 12:
+            return f'runtime_syscall(0x{addr:x}, r, ram);'
+        return translate(word, addr)
+
+    returns = []
+    for _ in range(256):
+        if pc == 0x109f84:
+            print(f'    return 0x{pc:x};', file=output)
+            return
+        word = word_at(pc)
+        if word >> 26 == 3:
+            returns.append(pc + 8)
+            print(f'    r[31].low = 0x{pc + 8:x};', file=output)
+            target = ((pc + 4) & 0xf0000000) | ((word & 0x3ffffff) << 2)
+        elif word == 0x03e00008 and returns:
+            target = returns.pop()
+            print(f'    if (r[31].low != 0x{target:x}) abort();', file=output)
+        else:
+            print('    ' + statement(word, pc), file=output)
+            pc += 4
+            continue
+        print('    ' + statement(word_at(pc + 4), pc + 4), file=output)
+        pc = target
+    raise ValueError('Kernel init exceeded probe instruction bound')
+
+
 def read_gradius_elf(image):
     with image.open('rb') as disc:
         elf = Disc(disc).lookup('SLUS_207.12')
@@ -105,6 +148,10 @@ def main():
                     break
             else:
                 raise ValueError('Missing second startup syscall')
+        # Bytes below the guest's clear loop are initialized by the ELF loader.
+        (build/'kernel-image.bin').write_bytes(elf[offset:offset + (0x486400 - base)])
+        with (build/'startup_calls.inc').open('w') as generated:
+            emit_kernel_calls(elf, offset, base, address + 4, generated)
     exe = build/'startup-host'
     subprocess.run(['cc', '-std=c11', '-Wall', '-Wextra', '-Werror', '-O2',
                     '-I', str(build), str(ROOT/'src/startup_probe.c'), '-o', str(exe)], check=True)
