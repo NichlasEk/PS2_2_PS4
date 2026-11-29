@@ -540,9 +540,11 @@ static Texture2D window_tex{};
 static uint32_t window_tex_w = 0, window_tex_h = 0;
 static std::vector<uint8_t> window_rgba;
 static void pump_window(PS2Runtime& runtime) {
+    runtime.gs().latchHostPresentationFrame();
     uint32_t w = 0, h = 0;
     if (runtime.gs().copyLatchedHostPresentationFrame(window_rgba, w, h) &&
         w && h && window_rgba.size() == uint64_t(w) * h * 4) {
+        for (size_t i = 3; i < window_rgba.size(); i += 4) window_rgba[i] = 255;
         if (w != window_tex_w || h != window_tex_h) {
             if (window_tex.id) UnloadTexture(window_tex);
             Image img{window_rgba.data(), static_cast<int>(w), static_cast<int>(h), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
@@ -649,6 +651,7 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
         if (vsync_tick != last_gs_vsync_tick) {
             last_gs_vsync_tick = vsync_tick;
             runtime->memory().gs().csr.fetch_or(0x8ull, std::memory_order_acq_rel);
+            if (windowed_mode()) pump_window(*runtime);
         }
         const uint64_t csr = runtime->memory().gs().csr.load(std::memory_order_acquire);
         const uint64_t imr = runtime->memory().gs().imr;
