@@ -19,6 +19,8 @@ float guest_fsqrt(float a);
 int32_t guest_cvt_word(float value);
 unsigned read_fbrst(void);
 void write_fbrst(unsigned value);
+unsigned read_vclip(void);
+void write_vclip(unsigned value);
 void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high);
 void write_guest(uint32_t addr, unsigned width, uint64_t value);
 void store_zero(uint32_t addr, unsigned size);
@@ -143,6 +145,19 @@ static inline void vu_qmfc2(unsigned rt, unsigned fs) {
     if (rt == 0) return;
     memcpy(&r[rt].low, &vf[fs][0], 8);
     memcpy(&r[rt].high, &vf[fs][2], 8);
+}
+
+static inline void vu_vclip(unsigned fs, unsigned ft) {
+    float w = vf[ft][3];
+    if (w < 0.0f) w = -w;
+    uint32_t c = 0;
+    if (vf[fs][0] > w) c |= 1u;
+    if (vf[fs][0] < -w) c |= 2u;
+    if (vf[fs][1] > w) c |= 4u;
+    if (vf[fs][1] < -w) c |= 8u;
+    if (vf[fs][2] > w) c |= 16u;
+    if (vf[fs][2] < -w) c |= 32u;
+    write_vclip(((read_vclip() << 6) | c) & 0x00ffffffu);
 }
 
 enum {

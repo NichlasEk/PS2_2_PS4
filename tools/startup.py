@@ -184,6 +184,10 @@ def statement(word, addr):
         return f'r[{rt}].low = sx32(read_fbrst());'
     if (word & ~(31 << 16)) == 0x48c0e000:
         return f'write_fbrst((uint32_t)r[{rt}].low);'
+    if (word & ~(31 << 16)) == 0x48409000:  # CFC2 $rt, $vi18 (CLIP)
+        return f'r[{rt}].low = sx32(read_vclip());'
+    if (word & ~(31 << 16)) == 0x48c09000:  # CTC2 $rt, $vi18 (CLIP)
+        return f'write_vclip((uint32_t)r[{rt}].low);'
     if op == 18 and rs == 1 and (word & 0x7fe) == 0:  # QMFC2
         return f'vu_qmfc2({rt}, {rd});'
     if op == 18 and rs == 5 and (word & 0x7fe) == 0:  # QMTC2
@@ -192,6 +196,8 @@ def statement(word, addr):
         dest = rs & 15
         to_acc = 1 if fn >= 0x3c else 0
         vfn = ((shift << 2) | (fn & 3)) if to_acc else fn
+        if to_acc and vfn == 0x1f:  # VCLIPw
+            return f'vu_vclip({rd}, {rt});'
         if to_acc and vfn == 0x38:  # VDIV
             return f'vq = guest_fdiv(vf[{rd}][{rs & 3}], vf[{rt}][{(rs >> 2) & 3}]);'
         if to_acc and vfn == 0x3b:  # VWAITQ

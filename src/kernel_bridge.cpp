@@ -44,6 +44,8 @@ extern "C" void write_fbrst(unsigned value) {
     if (value & 2) kernel().vu0().reset();
     guest_context().vu0_fbrst = value & 0xc0c;
 }
+extern "C" unsigned read_vclip() { return guest_context().vu0_clip_flags; }
+extern "C" void write_vclip(unsigned value) { guest_context().vu0_clip_flags = value & 0x00ffffffu; }
 extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
     kernel().memory().write128(addr, _mm_set_epi64x(high, low));
 }
