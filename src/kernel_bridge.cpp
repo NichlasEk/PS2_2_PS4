@@ -536,6 +536,37 @@ static void capture_display(GS& gs) {
     if (!output) throw std::runtime_error("Could not save GS display image");
     fprintf(stderr, "GS display %ux%u pixels differing from first=%zu\n", width, height, changed);
 }
+static Texture2D window_tex{};
+static uint32_t window_tex_w = 0, window_tex_h = 0;
+static std::vector<uint8_t> window_rgba;
+static void pump_window(PS2Runtime& runtime) {
+    uint32_t w = 0, h = 0;
+    if (runtime.gs().copyLatchedHostPresentationFrame(window_rgba, w, h) &&
+        w && h && window_rgba.size() == uint64_t(w) * h * 4) {
+        if (w != window_tex_w || h != window_tex_h) {
+            if (window_tex.id) UnloadTexture(window_tex);
+            Image img{window_rgba.data(), static_cast<int>(w), static_cast<int>(h), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
+            window_tex = LoadTextureFromImage(img);
+            window_tex_w = w;
+            window_tex_h = h;
+        } else {
+            UpdateTexture(window_tex, window_rgba.data());
+        }
+    }
+    BeginDrawing();
+    ClearBackground(BLACK);
+    if (window_tex.id) {
+        const float sw = static_cast<float>(GetScreenWidth());
+        const float sh = static_cast<float>(GetScreenHeight());
+        const float scale = std::min(sw / static_cast<float>(window_tex_w), sh / static_cast<float>(window_tex_h));
+        const float dw = static_cast<float>(window_tex_w) * scale;
+        const float dh = static_cast<float>(window_tex_h) * scale;
+        DrawTexturePro(window_tex, {0.0f, 0.0f, static_cast<float>(window_tex_w), static_cast<float>(window_tex_h)},
+                       {(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh}, {0.0f, 0.0f}, 0.0f, WHITE);
+    }
+    EndDrawing();
+    if (WindowShouldClose()) runtime.eeScheduler().requestStop();
+}
 static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     const auto pc = ctx->pc;
     unsigned syscall_pc = 0, unknown = 0;
@@ -623,6 +654,14 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
             runtime->eeScheduler().dispatchIrq(false, 0u);
         last_gs_irq_csr = unmasked;
     }
+    if (windowed_mode() && (blocks_executed & 4095u) == 0) {
+        static auto last_draw = std::chrono::steady_clock::now();
+        auto now = std::chrono::steady_clock::now();
+        if (now - last_draw >= std::chrono::milliseconds(16)) {
+            last_draw = now;
+            pump_window(*runtime);
+        }
+    }
     const bool hit_budget = !windowed_mode() && blocks_executed >= block_limit();
     const bool hit_idle = !windowed_mode() && inactive;
     if (hit_idle || unknown || (ctx->pc && !runtime->hasFunction(ctx->pc)) || hit_budget) {
@@ -675,45 +714,9 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         InitWindow(960, 672, "Gradius V");
         InitAudioDevice();
         runtime.audioBackend().setAudioReady(IsAudioDeviceReady());
-        SetTargetFPS(60);
-        std::atomic<bool> done{false};
-        std::thread game_thread([&]() {
-            scheduler.run();
-            done.store(true, std::memory_order_release);
-        });
-        Texture2D tex{};
-        uint32_t tex_w = 0, tex_h = 0;
-        std::vector<uint8_t> rgba;
-        while (!WindowShouldClose() && !done.load(std::memory_order_acquire)) {
-            uint32_t w = 0, h = 0;
-            if (runtime.gs().copyLatchedHostPresentationFrame(rgba, w, h) &&
-                w && h && rgba.size() == uint64_t(w) * h * 4) {
-                if (w != tex_w || h != tex_h) {
-                    if (tex.id) UnloadTexture(tex);
-                    Image img{rgba.data(), static_cast<int>(w), static_cast<int>(h), 1, PIXELFORMAT_UNCOMPRESSED_R8G8B8A8};
-                    tex = LoadTextureFromImage(img);
-                    tex_w = w;
-                    tex_h = h;
-                } else {
-                    UpdateTexture(tex, rgba.data());
-                }
-            }
-            BeginDrawing();
-            ClearBackground(BLACK);
-            if (tex.id) {
-                const float sw = static_cast<float>(GetScreenWidth());
-                const float sh = static_cast<float>(GetScreenHeight());
-                const float scale = std::min(sw / static_cast<float>(tex_w), sh / static_cast<float>(tex_h));
-                const float dw = static_cast<float>(tex_w) * scale;
-                const float dh = static_cast<float>(tex_h) * scale;
-                DrawTexturePro(tex, {0.0f, 0.0f, static_cast<float>(tex_w), static_cast<float>(tex_h)},
-                               {(sw - dw) * 0.5f, (sh - dh) * 0.5f, dw, dh}, {0.0f, 0.0f}, 0.0f, WHITE);
-            }
-            EndDrawing();
-        }
-        scheduler.requestStop();
-        game_thread.join();
-        if (tex.id) UnloadTexture(tex);
+        pump_window(runtime);
+        scheduler.run();
+        if (window_tex.id) UnloadTexture(window_tex);
         CloseAudioDevice();
         CloseWindow();
         std::exit(0);
