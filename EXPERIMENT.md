@@ -46,3 +46,11 @@ Ran the Linux kernel probe from the US disc. The callback at guest address 0x800
 The translated caller passes 2 in the JAL delay slot. The Linux probe uses a bounds-checked host memset binding for the pinned ELF's libc routine and executes the guest loops that build both free lists. The probe checks the list heads and every next pointer, including the null terminators, for 128 records of 64 bytes and 64 records of 16 bytes.
 
 Both Timer 3 starting conditions reach AddIntcHandler with cause 11 and guest handler 0x0010ac40. PS2Recomp returned ID 1 in each fresh process. The game stored it in RAM and reached 0x00109da0 with return address 0x0010a770. Interrupt delivery and Timer 2 register programming are still pending.
+
+## First Timer 2 compare interrupt
+
+Both fresh Linux test processes program count 0, compare 0xffff and mode 0x382, enable INTC cause 11 and return to guest PC 0x0010a070. The probe binds the three guest MMIO write helpers to PS2Recomp's timer register model. It models the EIE bit during the initialization critical section.
+
+The probe fast-forwards scheduler time to one cycle before compare, checks the clear compare flag, then accounts the final cycle. At 33,553,920 elapsed EE cycles the scheduler dispatches the registered guest handler at 0x0010ac40 with cause 11. The translated handler takes the empty-alarm-list path and writes 0xffffffff to guest RAM at 0x003e8a64. The test stops at 0x0010adf0 inside the handler. Main-thread gameplay, ISR return and real-time pacing are outside this check.
+
+The first delivery failed with “EE invocation stack space exhausted”. Gradius V occupies the top MiB with its main stack. The Linux probe wraps the pinned runtime's callback stack reservation and, when the normal reservation fails, allocates a 16 KiB aligned block from the configured guest heap for the lifetime of this process. The callback test checks its incoming stack pointer. No physical console was involved.

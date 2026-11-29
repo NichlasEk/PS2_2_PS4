@@ -47,6 +47,12 @@ def statement(word, addr):
     op, rs, rt = word >> 26, word >> 21 & 31, word >> 16 & 31
     disp = struct.unpack('<h', struct.pack('<H', word & 65535))[0]
     ea = f'(uint32_t)r[{rs}].low + (uint32_t)({disp})'
+    if (word & ~(31 << 16)) == 0x40006000:
+        return f'r[{rt}].low = sx32(guest_irq_status());'
+    if word in (0x42000038, 0x42000039):
+        return f'guest_set_eie({int(word == 0x42000038)});'
+    if word == 15:
+        return 'atomic_thread_fence(memory_order_seq_cst);'
     if op == 11:
         return f'r[{rt}].low = r[{rs}].low < (uint64_t)(int64_t)({disp});'
     if op in (43, 63):
@@ -230,6 +236,16 @@ def main():
             ('timer2_entry', 0x10a6a0, 0x10a770,
              {0x1196a4: 'guest_memset', 0x10b968: 'init_small_pool', 0x100a50: 'add_irq'},
              (0x109da0, 0x10a7d4)),
+            ('irq_disable', 0x109da0, 0x109df4, {}, ()),
+            ('irq_restore', 0x109df8, 0x109e10, {}, ()),
+            ('intc_enable', 0x100aa0, 0x100ab0, {}, ()),
+            ('enable_cause', 0x1018a8, 0x101910,
+             {0x109da0: 'irq_disable', 0x109df8: 'irq_restore', 0x100aa0: 'intc_enable'}, ()),
+            ('timer2_program', 0x10a770, 0x10a7f4,
+             {0x10a670: 'timer2_count', 0x10a680: 'timer2_mode', 0x10a690: 'timer2_compare',
+              0x1018a8: 'enable_cause', 0x109df8: 'irq_restore'}, ()),
+            ('irq_enter', 0x10ac40, 0x10ac94, {}, (0x10ac94, 0x10ade4)),
+            ('irq_no_alarm', 0x10ade4, 0x10adf0, {}, (0x10adf0,)),
             ('init_small_pool', 0x10b968, 0x10b9b4, {}, ()),
             ('add_irq', 0x100a50, 0x100a60, {}, ()),
             ('call_timer', 0x10a060, 0x10a068, {}, (0x10a528,)),

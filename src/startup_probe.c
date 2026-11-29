@@ -34,6 +34,11 @@ static unsigned heap_setup(void) {
 
 extern unsigned read_timer_mode(void);
 extern void set_timer_compare_for_test(void);
+extern unsigned guest_irq_status(void);
+extern void guest_set_eie(int enabled);
+extern unsigned timer2_read(unsigned addr);
+extern void timer2_write(unsigned addr, unsigned value);
+extern unsigned long long deliver_timer2(void);
 static unsigned timer_reads, timer_mode;
 
 static uint64_t read_guest(uint32_t addr, unsigned width) {
@@ -43,6 +48,8 @@ static uint64_t read_guest(uint32_t addr, unsigned width) {
         timer_mode = read_timer_mode();
         return timer_mode;
     }
+    if ((addr == 0x10001000 || addr == 0x10001010 || addr == 0x10001020) && width == 4)
+        return timer2_read(addr);
     if (addr >= 0x80000000u && addr < 0x82000000u) addr -= 0x80000000u;
     if (addr > sizeof(ram) - width || addr % width) abort();
     memcpy(&value, ram + addr, width);
@@ -119,6 +126,48 @@ static void verify_pool(unsigned head, unsigned base, unsigned count, unsigned s
         unsigned expected = i + 1 == count ? 0 : base + (i + 1) * stride;
         if (read_guest(base + i * stride, 4) != expected) abort();
     }
+}
+
+static unsigned irq_disable(void) {
+#include "irq_disable.inc"
+}
+static unsigned irq_restore(void) {
+#include "irq_restore.inc"
+}
+static unsigned intc_enable(void) {
+#include "intc_enable.inc"
+}
+static unsigned enable_cause(void) {
+#include "enable_cause.inc"
+}
+// Bind the three guest register-write wrappers directly to the EE MMIO model.
+static unsigned timer2_count(void) {
+    timer2_write(0x10001000, (unsigned)r[4].low);
+    return (unsigned)r[31].low;
+}
+static unsigned timer2_mode(void) {
+    timer2_write(0x10001010, (unsigned)r[4].low);
+    return (unsigned)r[31].low;
+}
+static unsigned timer2_compare(void) {
+    timer2_write(0x10001020, (unsigned)r[4].low);
+    return (unsigned)r[31].low;
+}
+static unsigned timer2_program(void) {
+#include "timer2_program.inc"
+}
+static unsigned irq_enter(void) {
+#include "irq_enter.inc"
+}
+static unsigned irq_no_alarm(void) {
+#include "irq_no_alarm.inc"
+}
+unsigned run_guest_irq11(void *regs) {
+    memcpy(r, regs, sizeof(r));
+    if (r[4].low != 11 || irq_enter() != 0x10ade4) abort();
+    unsigned pc = irq_no_alarm();
+    memcpy(regs, r, sizeof(r));
+    return pc;
 }
 
 static unsigned call_timer(void) {
@@ -264,6 +313,12 @@ int main(void) {
     verify_pool(0x3e8a5c, 0x48bf40, 128, 64);
     verify_pool(0x48e340, 0x48df40, 64, 16);
     fprintf(report, "Timer 2 pools verified: entries=128+64 IRQ11 id=%u next_pc=%08x\n", irq, pc);
+    if (irq_disable() != 0x10a770 || timer2_program() != 0x10a070 ||
+        r[2].low != 0 || r[29].low != 0x1fffff0 ||
+        timer2_read(0x10001010) != 0x382 || timer2_read(0x10001020) != 0xffff) return 1;
+    unsigned long long elapsed = deliver_timer2();
+    if (read_guest(0x3e8a64, 4) != UINT32_MAX) return 1;
+    fprintf(report, "IRQ11 delivered after %llu EE cycles; guest handler reached 0x0010adf0\n", elapsed);
 #endif
     fflush(report);
 #ifdef STARTUP_PS4
