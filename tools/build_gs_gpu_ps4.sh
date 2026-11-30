@@ -55,14 +55,14 @@ vals = ", ".join(f"0x{b:02x}" for b in data)
 Path(sys.argv[2]).write_text(f"static const uint8_t kScanoutCt32Bin[{len(data)}] = {{{vals}}};\n")
 PYSH
 
-# 3. Build PS4 eboot (host CPU only does lightweight tile binning + PM4 submit!)
-flags=(-std=c++20 -O3 -march=btver2 -ffp-contract=off -fno-math-errno -I"$out/include" -I"$runtime/include" -I"$runtime/src/lib" -ffunction-sections -fdata-sections)
+# 3. Build PS4 eboot using GSPs4GnmBackend (GSRasterBackend)
+flags=(-std=c++20 -O3 -march=btver2 -ffp-contract=off -fno-math-errno -I"$PWD/src" -I"$out/include" -I"$runtime/include" -I"$runtime/src/lib" -ffunction-sections -fdata-sections)
 ps4=(--target=x86_64-pc-freebsd12-elf --sysroot="$sdk" -nostdinc++ -isystem "$sdk/include/c++/v1" -isystem "$sdk/include" -D_GNU_SOURCE -D__ORBIS__ -fPIC)
-for source in "$runtime/src/lib/gs/ps2_gs_memory.cpp" src/ps4/gs_replay/gpu_main.cpp; do
+for source in "$runtime/src/lib/gs/ps2_gs_memory.cpp" src/ps4/gs_gnm_backend.cpp src/ps4/gs_replay/gpu_main.cpp; do
     clang++ "${flags[@]}" "${ps4[@]}" -c "$source" -o "$out/$(basename "$source" .cpp).o"
 done
 ld.lld -m elf_x86_64 -pie --gc-sections --script "$sdk/link.x" --eh-frame-hdr -L"$sdk/lib" \
-    "$sdk/lib/crt1.o" "$out/gpu_main.o" "$out/ps2_gs_memory.o" -lSceGnmDriver -lSceVideoOut -lc++ -lc++abi -lc -lkernel -o "$out/replay_gpu.elf"
+    "$sdk/lib/crt1.o" "$out/gpu_main.o" "$out/gs_gnm_backend.o" "$out/ps2_gs_memory.o" -lSceGnmDriver -lSceVideoOut -lc++ -lc++abi -lc -lkernel -o "$out/replay_gpu.elf"
 "$sdk/bin/linux/create-fself" -in "$out/replay_gpu.elf" -out "$out/replay_gpu.oelf" --eboot "$out/app0/eboot.bin" --paid 0x3800000000000011
 cp "$sdk/samples/graphics/sce_module/libc.prx" "$out/app0/sce_module/"
 cp "$trace" "$out/app0/frame.gs"
