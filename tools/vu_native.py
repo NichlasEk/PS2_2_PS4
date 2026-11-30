@@ -85,6 +85,7 @@ def emit_dispatch(profiles, limit):
             program.owner = this;
             program.revision = revision;
             program.entries.fill(&&bindOpcode);
+            vuMasks(this).safeDirect.fill(0u);
         }
     }
 """
@@ -96,6 +97,85 @@ bindOpcode:
         {
             const unsigned slot = m_state.pc / 8u;
             const auto &pair = m_decodedCodeCache[slot];
+            const uint32_t pairCount = std::min<uint32_t>(m_cachedCodeSize / 8u, kMaxDecodedPairs);
+            vuMasks(this).safeDirect[slot] = [&]() -> uint8_t {
+                if (slot >= pairCount) return 0u;
+                auto accumTouched = [&](uint32_t s, std::array<uint8_t, 32> &lanes) {
+                    const auto &p = m_decodedCodeCache[s];
+                    for (uint8_t k = 0; k < p.upperUsage.vfReadCount; ++k)
+                        lanes[p.upperUsage.vfRead[k].reg] |= p.upperUsage.vfRead[k].lanes;
+                    for (uint8_t k = 0; k < p.lowerUsage.vfReadCount; ++k)
+                        lanes[p.lowerUsage.vfRead[k].reg] |= p.lowerUsage.vfRead[k].lanes;
+                    if (p.upperUsage.vfWrite.reg)
+                        lanes[p.upperUsage.vfWrite.reg] |= p.upperUsage.vfWrite.lanes;
+                    if (p.lowerUsage.vfWrite.reg)
+                        lanes[p.lowerUsage.vfWrite.reg] |= p.lowerUsage.vfWrite.lanes;
+                };
+                auto pairReadsFlags = [&](uint32_t s) -> bool {
+                    const auto &p = m_decodedCodeCache[s];
+                    if (p.iBit) return false;
+                    const uint32_t hi7 = (p.lower >> 25) & 0x7Fu;
+                    return (hi7 == 0x14u || hi7 == 0x15u || hi7 == 0x16u || hi7 == 0x17u ||
+                            hi7 == 0x1Au || hi7 == 0x1Bu || hi7 == 0x1Cu);
+                };
+                auto isDirectBranch = [&](uint32_t s, int32_t &targetSlot) -> bool {
+                    const auto &p = m_decodedCodeCache[s];
+                    if (p.iBit || p.lowerUsage.pipeline != PipelineBranch) return false;
+                    const uint32_t hi7 = (p.lower >> 25) & 0x7Fu;
+                    if (hi7 == 0x20u || hi7 == 0x21u || hi7 == 0x28u || hi7 == 0x29u ||
+                        (hi7 >= 0x2Cu && hi7 <= 0x2Fu)) {
+                        int32_t imm = static_cast<int32_t>(p.lower & 0x7FFu);
+                        if (imm & 0x400) imm |= ~0x7FF;
+                        targetSlot = static_cast<int32_t>(s) + 1 + imm;
+                        return true;
+                    }
+                    return false;
+                };
+                std::array<uint8_t, 32> touched{};
+                bool flagHazard = false;
+                bool conservative = false;
+                auto visit = [&](auto &&self, uint32_t cur, int depth, int pendingBranchTarget) -> void {
+                    if (conservative || depth > 3) return;
+                    if (cur >= pairCount) { conservative = true; return; }
+                    if (depth > 0) {
+                        accumTouched(cur, touched);
+                        if (pairReadsFlags(cur)) flagHazard = true;
+                    }
+                    if (depth == 3) return;
+                    const auto &cp = m_decodedCodeCache[cur];
+                    if (cp.dBit || cp.tBit) { conservative = true; return; }
+                    if (pendingBranchTarget >= 0) {
+                        self(self, static_cast<uint32_t>(pendingBranchTarget), depth + 1, -1);
+                        return;
+                    }
+                    if (!cp.iBit && cp.lowerUsage.pipeline == PipelineBranch) {
+                        int32_t tgt = -1;
+                        if (!isDirectBranch(cur, tgt) || tgt < 0 || static_cast<uint32_t>(tgt) >= pairCount) {
+                            conservative = true;
+                            return;
+                        }
+                        self(self, cur + 1u, depth + 1, tgt);
+                        const uint32_t hi7 = (cp.lower >> 25) & 0x7Fu;
+                        if (hi7 != 0x20u && hi7 != 0x21u)
+                            self(self, cur + 1u, depth + 1, -1);
+                        return;
+                    }
+                    self(self, cur + 1u, depth + 1, -1);
+                };
+                visit(visit, slot, 0, -1);
+                if (conservative) return 0u;
+                uint8_t flags = 0u;
+                const auto uW = pair.upperUsage.vfWrite;
+                const auto lW = pair.lowerUsage.vfWrite;
+                const bool sameRegOverlap = (uW.reg != 0u && uW.reg == lW.reg && (uW.lanes & lW.lanes) != 0u);
+                if (!sameRegOverlap && pair.upperVfShadowReg == 0u && uW.reg != 0u && (touched[uW.reg] & uW.lanes) == 0u)
+                    flags |= 1u;
+                if (!sameRegOverlap && lW.reg != 0u && (touched[lW.reg] & lW.lanes) == 0u)
+                    flags |= 2u;
+                if (!flagHazard && !pairReadsFlags(slot))
+                    flags |= 4u;
+                return flags;
+            }();
             const uint64_t words = (uint64_t(pair.upper) << 32) | pair.lower;
             const auto end = std::end(opcodes);
             const auto it = std::lower_bound(std::begin(opcodes), end, words,
@@ -166,15 +246,25 @@ def generate(core, vu, profile, limit):
             };
             static_assert(!upperWrite.reg || vfLatency(decoded.upperUsage) == kFmacLatency);
             static_assert(!writeLowerVf || vfLatency(decoded.lowerUsage) == kFmacLatency);
+            auto &masks = vuMasks(this);
+            const uint8_t safeFlags = masks.safeDirect[(m_state.pc >> 3) & 2047u];
             float *upperResult = nullptr, *lowerResult = nullptr;
-            if constexpr (upperWrite.reg)
-                upperResult = reserveVfWrite(vuMasks(this), m_vfWritePipeline, m_cycle,
-                                             upperWrite.reg, upperWrite.lanes);
+            if constexpr (upperWrite.reg) {
+                if (__builtin_expect((safeFlags & 1u) != 0u, 1))
+                    upperResult = m_state.vf[upperWrite.reg];
+                else
+                    upperResult = reserveVfWrite(masks, m_vfWritePipeline, m_cycle,
+                                                 upperWrite.reg, upperWrite.lanes);
+            }
             if constexpr (writeLowerVf) {
-                lowerResult = reserveVfWrite(vuMasks(this), m_vfWritePipeline, m_cycle,
-                                             lowerWrite.reg, lowerWrite.lanes);
-                // A load outside the provided VU RAM can leave the old value intact.
-                std::memcpy(lowerResult, m_state.vf[lowerWrite.reg], 16u);
+                if (__builtin_expect((safeFlags & 2u) != 0u, 1)) {
+                    lowerResult = m_state.vf[lowerWrite.reg];
+                } else {
+                    lowerResult = reserveVfWrite(masks, m_vfWritePipeline, m_cycle,
+                                                 lowerWrite.reg, lowerWrite.lanes);
+                    // A load outside the provided VU RAM can leave the old value intact.
+                    std::memcpy(lowerResult, m_state.vf[lowerWrite.reg], 16u);
+                }
             }
             auto writeLower = [&](float *dst, const float *value, uint8_t lanes) __attribute__((always_inline)) {
                 if constexpr (writeLowerVf) applyDest(lowerResult, value, lanes);
