@@ -211,6 +211,95 @@ assert "g_gifBufPool" in s
 Path(sys.argv[2]).write_text(s)
 PYGIF
 
+# Add SSE4.1 fast paths for common VIF1 UNPACK formats (V4-32, V3-32, V2-32, V4-16, V4-8)
+python3 - "$rt_build/GradiusVif1.cpp" "$out/gen/GradiusVif1.cpp" <<'PYVIF'
+import sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text()
+anchor = """            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            {
+                const uint8_t *srcBase = data + pos;
+                uint32_t srcIndex = 0u;
+                for (uint32_t writeIndex = 0; writeIndex < writeVectorCount; ++writeIndex)"""
+fast = """            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= sizeBytes)
+            {
+                const uint8_t *srcBase = data + pos;
+                bool unpackedFast = false;
+                if (cl >= wl && !maskEnable && (vif1_regs.mode & 3u) == 0u)
+                {
+                    const bool contig = (cl == wl);
+                    if (vn == 3u && vl == 0u) // V4-32
+                    {
+                        if (contig)
+                        {
+                            if (vuAddr + writeVectorCount <= 1024u)
+                                std::memcpy(m_vu1Data + vuAddr * 16u, srcBase, writeVectorCount * 16u);
+                            else
+                            {
+                                const uint32_t first = 1024u - vuAddr;
+                                std::memcpy(m_vu1Data + vuAddr * 16u, srcBase, first * 16u);
+                                std::memcpy(m_vu1Data, srcBase + first * 16u, (writeVectorCount - first) * 16u);
+                            }
+                        }
+                        else
+                        {
+                            for (uint32_t i = 0; i < writeVectorCount; ++i)
+                            {
+                                const uint32_t d = (vuAddr + (i / wl) * cl + (i % wl)) & 0x3FFu;
+                                std::memcpy(m_vu1Data + d * 16u, srcBase + i * 16u, 16u);
+                            }
+                        }
+                        unpackedFast = true;
+                    }
+                    else if (vn == 2u && vl == 0u) // V3-32
+                    {
+                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        {
+                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
+                            std::memcpy(m_vu1Data + d * 16u, srcBase + i * 12u, 12u);
+                        }
+                        unpackedFast = true;
+                    }
+                    else if (vn == 1u && vl == 0u) // V2-32
+                    {
+                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        {
+                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
+                            std::memcpy(m_vu1Data + d * 16u, srcBase + i * 8u, 8u);
+                        }
+                        unpackedFast = true;
+                    }
+                    else if (vn == 3u && vl == 1u) // V4-16 (SSE4.1)
+                    {
+                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        {
+                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
+                            __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(srcBase + i * 8u));
+                            __m128i out = zeroExtend ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw);
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(m_vu1Data + d * 16u), out);
+                        }
+                        unpackedFast = true;
+                    }
+                    else if (vn == 3u && vl == 2u) // V4-8 (SSE4.1)
+                    {
+                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        {
+                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
+                            uint32_t w4; std::memcpy(&w4, srcBase + i * 4u, 4u);
+                            __m128i raw = _mm_cvtsi32_si128(static_cast<int>(w4));
+                            __m128i out = zeroExtend ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw);
+                            _mm_storeu_si128(reinterpret_cast<__m128i *>(m_vu1Data + d * 16u), out);
+                        }
+                        unpackedFast = true;
+                    }
+                }
+                uint32_t srcIndex = 0u;
+                for (uint32_t writeIndex = 0; !unpackedFast && writeIndex < writeVectorCount; ++writeIndex)"""
+assert anchor in s, "VIF1 UNPACK anchor not found"
+s = '#include <smmintrin.h>\n' + s.replace(anchor, fast, 1)
+Path(sys.argv[2]).write_text(s)
+PYVIF
+
 bash tools/build_movie_decoder.sh
 cp build/movie-decoder/libmpeg2-0.5.1/COPYING "$out/app0/libmpeg2-COPYING"
 
@@ -323,7 +412,7 @@ RT_SRCS=(
     "$rt/src/lib/Kernel/Syscalls/Thread.cpp"
     "$out/gen/GradiusEeScheduler.cpp"
     "$out/gen/GradiusPs2Memory.cpp"
-    "$rt_build/GradiusVif1.cpp"
+    "$out/gen/GradiusVif1.cpp"
     "$rt_build/GradiusAudioStream.cpp"
     "$out/gen/GradiusVu1Unity.cpp"
     "$out/gen/GradiusGsCpuBackend.cpp"

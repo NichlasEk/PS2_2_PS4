@@ -901,7 +901,7 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     const auto pc = ctx->pc;
     unsigned syscall_pc = 0, unknown = 0, executed = 0;
     if (pc == 0x101a60) worker_ran = runtime->eeScheduler().currentThreadId() == 2;
-    const unsigned max_blocks = windowed_mode() ? 1024u :
+    const unsigned max_blocks = windowed_mode() ? 4096u :
         std::min(256u, blocks_executed < block_limit() ? block_limit() - blocks_executed : 1u);
     ctx->pc = execute_guest_block(pc, ctx->r, ctx->f, &ctx->f_acc, &ctx->fcr31, &ctx->hi, &ctx->lo, &ctx->hi1, &ctx->lo1, &ctx->sa, ctx->vu0_vf, &ctx->vu0_acc, &ctx->vu0_q, max_blocks, &executed, &syscall_pc, &unknown);
     const unsigned prev_blocks = blocks_executed;
@@ -910,7 +910,7 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     static unsigned last_main_block;
     if (runtime->eeScheduler().currentThreadId() == 1) last_main_block = blocks_executed;
     bool inactive = false;
-    if ((blocks_executed >> 8) != (prev_blocks >> 8)) {
+    if ((blocks_executed >> 14) != (prev_blocks >> 14)) {
         auto now = std::chrono::steady_clock::now();
         if (blocks_executed - last_main_block < 512) last_main = now;
         inactive = now - last_main >= std::chrono::seconds(5);
