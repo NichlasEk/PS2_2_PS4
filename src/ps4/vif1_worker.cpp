@@ -8,6 +8,9 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#ifdef __ORBIS__
+#include <orbis/libkernel.h>
+#endif
 
 namespace GradiusGraphics {
 namespace {
@@ -16,6 +19,15 @@ thread_local bool consumingGs = false;
 thread_local bool isolatedContext = false;
 thread_local bool emittedGif = false;
 std::atomic<uint64_t> gifBatches{0};
+std::atomic<uint64_t> vifBusyUs{0};
+std::atomic<uint64_t> gsBusyUs{0};
+static inline uint64_t nowUs() {
+#ifdef __ORBIS__
+    return sceKernelGetProcessTime();
+#else
+    return 0u;
+#endif
+}
 
 struct GsJob {
     bool isPacket = false;
@@ -50,6 +62,7 @@ class GsQueue {
             }
             GsJob &job = slots[idx];
             std::exception_ptr error;
+            const uint64_t t0 = nowUs();
             try {
                 if (!skip) {
                     if (job.isPacket) {
@@ -62,6 +75,7 @@ class GsQueue {
             } catch (...) {
                 error = std::current_exception();
             }
+            gsBusyUs.fetch_add(nowUs() - t0, std::memory_order_relaxed);
             job.packetFn = nullptr;
             job.callback = nullptr;
             {
@@ -150,12 +164,14 @@ class Queue {
                 skip = bool(failure);
             }
             std::exception_ptr error;
+            const uint64_t t0 = nowUs();
             try {
                 isolatedContext = job.isolated;
                 if (!skip) job.command(job.buffer);
             } catch (...) {
                 error = std::current_exception();
             }
+            vifBusyUs.fetch_add(nowUs() - t0, std::memory_order_relaxed);
             isolatedContext = false;
             if (emittedGif) {
                 gifBatches.fetch_add(1, std::memory_order_release);
@@ -232,6 +248,10 @@ void noteGifPacket(bool nativePacked) {
     else if (nativePacked) gifBatches.fetch_add(1, std::memory_order_release);
 }
 uint64_t completedGifBatches() { return gifBatches.load(std::memory_order_acquire); }
+void takePerfUs(uint64_t &vifUs, uint64_t &gsUs) {
+    vifUs = vifBusyUs.exchange(0, std::memory_order_relaxed);
+    gsUs = gsBusyUs.exchange(0, std::memory_order_relaxed);
+}
 void submit(Command command, Buffer buffer, bool isolated) {
     queue->push({std::move(command), std::move(buffer), isolated});
     pending = true;

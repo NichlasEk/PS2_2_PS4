@@ -881,12 +881,17 @@ static void pump_window(PS2Runtime& runtime) {
         static FILE *ps4_fps_log = nullptr;
         if (!ps4_fps_log) ps4_fps_log = std::fopen("/data/gradius-v-fps.log", "w");
         if (ps4_fps_log) {
-            const auto& gsr = runtime.memory().gs();
-            std::fprintf(ps4_fps_log, "fps=%.1f frames=%u ms=%lld pm=%x d1=%x d2=%x gif=%llu\n",
+            uint64_t vifUs = 0, gsUs = 0, binUs = 0, wfUs = 0, prims = 0, flushes = 0;
+            gfx::takePerfUs(vifUs, gsUs);
+            ps4GnmTakePerfStats(binUs, wfUs, prims, flushes);
+            const double invF = fps_frames ? (1.0 / static_cast<double>(fps_frames)) : 0.0;
+            std::fprintf(ps4_fps_log,
+                         "fps=%.1f frames=%u ms=%lld vif=%.1f gs=%.1f bin=%.1f wf=%.1f prims=%u fl=%u gif=%llu\n",
                          display_fps, fps_frames, (long long)fps_ms,
-                         (unsigned)(__atomic_load_n(&gsr.pmode, __ATOMIC_RELAXED) & 0xFFu),
-                         (unsigned)(__atomic_load_n(&gsr.dispfb1, __ATOMIC_RELAXED) & 0x1FFu),
-                         (unsigned)(__atomic_load_n(&gsr.dispfb2, __ATOMIC_RELAXED) & 0x1FFu),
+                         (vifUs * 0.001) * invF, (gsUs * 0.001) * invF,
+                         (binUs * 0.001) * invF, (wfUs * 0.001) * invF,
+                         fps_frames ? static_cast<unsigned>(prims / fps_frames) : 0u,
+                         static_cast<unsigned>(flushes),
                          (unsigned long long)gfx::completedGifBatches());
             std::fflush(ps4_fps_log);
         }

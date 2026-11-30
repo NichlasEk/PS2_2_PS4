@@ -25,6 +25,7 @@ bool onGsWorker();
 bool isolatedVu();
 void noteGifPacket(bool nativePacked = false);
 uint64_t completedGifBatches();
+void takePerfUs(uint64_t &vifUs, uint64_t &gsUs);
 bool canQueueVu();
 void submit(Command command, Buffer buffer = {}, bool isolated = false);
 void submitGsPacket(const uint8_t *data, uint32_t size, GsPacketFn fn);

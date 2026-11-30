@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <condition_variable>
 #include <cstdio>
@@ -162,6 +163,10 @@ void writeShaderWithInfo(uint8_t *dst, const uint8_t *code, size_t codeSize,
 
 class GSPs4GnmBackend;
 GSPs4GnmBackend *g_activeGnmBackend = nullptr;
+std::atomic<uint64_t> g_perfBinUs{0};
+std::atomic<uint64_t> g_perfWfUs{0};
+std::atomic<uint64_t> g_perfPrims{0};
+std::atomic<uint64_t> g_perfFlushes{0};
 
 class GSPs4GnmBackend final : public GSRasterBackend {
   static constexpr size_t kAlign = 0x200000;
@@ -535,7 +540,11 @@ class GSPs4GnmBackend final : public GSRasterBackend {
         flushQueue_.pop_front();
         flushCv_.notify_all();
       }
+      const uint64_t tb0 = sceKernelGetProcessTime();
       const bool ok = binScene(job.scene, job.prims, job.cluts, flushScratch_);
+      g_perfBinUs.fetch_add(sceKernelGetProcessTime() - tb0, std::memory_order_relaxed);
+      g_perfPrims.fetch_add(job.prims.size(), std::memory_order_relaxed);
+      g_perfFlushes.fetch_add(1u, std::memory_order_relaxed);
       Pm4Builder pm4{job.dcb, 0};
       if (ok) {
         pm4.computeBarrier();
@@ -1160,8 +1169,13 @@ public:
       clutCacheCount_ = 0;
     }
 
-    const bool hasPrims = !presentPrims_.empty() &&
-                          binScene(scene, presentPrims_, presentCluts_, presentScratch_);
+    bool hasPrims = false;
+    if (!presentPrims_.empty()) {
+      const uint64_t tb0 = sceKernelGetProcessTime();
+      hasPrims = binScene(scene, presentPrims_, presentCluts_, presentScratch_);
+      g_perfBinUs.fetch_add(sceKernelGetProcessTime() - tb0, std::memory_order_relaxed);
+      g_perfPrims.fetch_add(presentPrims_.size(), std::memory_order_relaxed);
+    }
 
     Pm4Builder pm4{dcb, 0};
     pm4.computeBarrier();
@@ -1239,6 +1253,7 @@ public:
     // Triple-buffered pipelined flip: only wait for flip (seq - 1) so the GPU
     // can stay 1 frame ahead without quantizing 17-18ms frames down to 30 FPS.
     if (seq > 1u) {
+      const uint64_t tw0 = sceKernelGetProcessTime();
       const uint32_t waitSeq = seq - 1u;
       for (unsigned i = 0; i < 15000; ++i) {
         OrbisVideoOutFlipStatus st{};
@@ -1247,6 +1262,7 @@ public:
         }
         sceKernelUsleep(200);
       }
+      g_perfWfUs.fetch_add(sceKernelGetProcessTime() - tw0, std::memory_order_relaxed);
     }
     out.width = kGameW;
     out.height = kGameH;
@@ -1379,4 +1395,11 @@ std::unique_ptr<GSRasterBackend> createPs4GnmBackend() {
 
 bool ps4GnmPresentMovieRgba(const uint8_t *rgba, uint32_t width, uint32_t height) {
   return g_activeGnmBackend ? g_activeGnmBackend->presentMovieRgba(rgba, width, height) : false;
+}
+
+void ps4GnmTakePerfStats(uint64_t &binUs, uint64_t &wfUs, uint64_t &prims, uint64_t &flushes) {
+  binUs = g_perfBinUs.exchange(0, std::memory_order_relaxed);
+  wfUs = g_perfWfUs.exchange(0, std::memory_order_relaxed);
+  prims = g_perfPrims.exchange(0, std::memory_order_relaxed);
+  flushes = g_perfFlushes.exchange(0, std::memory_order_relaxed);
 }
