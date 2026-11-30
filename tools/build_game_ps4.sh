@@ -141,13 +141,24 @@ import sys
 from pathlib import Path
 s = Path(sys.argv[1]).read_text()
 old_chain = "                    std::vector<uint8_t> chainBuf;"
-new_chain = "                    static std::vector<uint8_t> chainBuf;\n                    chainBuf.clear();\n                    if (chainBuf.capacity() < (512u << 10)) chainBuf.reserve(512u << 10);"
+new_chain = "                    std::vector<uint8_t> chainBuf;\n                    if (!g_dmaChainPool.empty()) { chainBuf = std::move(g_dmaChainPool.back()); g_dmaChainPool.pop_back(); }\n                    chainBuf.clear();\n                    if (chainBuf.capacity() < (512u << 10)) chainBuf.reserve(512u << 10);"
 old_tag = "        std::vector<uint8_t> tagBytes;"
 new_tag = "        static std::vector<uint8_t> tagBytes;\n        tagBytes.clear();"
 old_data = "        std::vector<uint8_t> data;"
 new_data = "        static std::vector<uint8_t> data;\n        data.clear();"
 assert old_chain in s and old_tag in s and old_data in s, "GradiusPs2Memory DMA vectors not found"
+s = s.replace("#include <cstring>\n", "#include <cstring>\nstatic std::vector<std::vector<uint8_t>> g_dmaChainPool;\n", 1)
 s = s.replace(old_chain, new_chain, 1).replace(old_tag, new_tag, 1).replace(old_data, new_data, 1)
+s = s.replace(
+    "    m_pendingGifTransfers.clear();",
+    "    for (auto &p : m_pendingGifTransfers) { if (p.chainData.capacity() > 0 && g_dmaChainPool.size() < 8) { p.chainData.clear(); g_dmaChainPool.push_back(std::move(p.chainData)); } }\n    m_pendingGifTransfers.clear();",
+    1,
+)
+s = s.replace(
+    "    m_pendingVif1Transfers.clear();",
+    "    for (auto &p : m_pendingVif1Transfers) { if (p.chainData.capacity() > 0 && g_dmaChainPool.size() < 8) { p.chainData.clear(); g_dmaChainPool.push_back(std::move(p.chainData)); } }\n    m_pendingVif1Transfers.clear();",
+    1,
+)
 Path(sys.argv[2]).write_text(s)
 PYMEM
 
