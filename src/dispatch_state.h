@@ -10,7 +10,48 @@ extern unsigned sa, fcr_written;
 extern float f[32], acc;
 extern float vf[32][4], vacc[4], vq;
 static inline uint64_t sx32(uint32_t x) { return (uint64_t)(int64_t)(int32_t)x; }
+#ifdef PS2RECOMP_KERNEL
+extern unsigned char *guest_ram_base;
+uint64_t read_guest_slow(uint32_t addr, unsigned width);
+void write_guest_slow(uint32_t addr, unsigned width, uint64_t value);
+
+static inline uint64_t read_guest(uint32_t addr, unsigned width) {
+    if (__builtin_expect(addr < (32u << 20) && !(addr & (width - 1u)), 1)) {
+        switch (width) {
+        case 1: return guest_ram_base[addr];
+        case 2: { uint16_t v; memcpy(&v, guest_ram_base + addr, 2); return v; }
+        case 4: { uint32_t v; memcpy(&v, guest_ram_base + addr, 4); return v; }
+        case 8: { uint64_t v; memcpy(&v, guest_ram_base + addr, 8); return v; }
+        }
+    }
+    return read_guest_slow(addr, width);
+}
+
+static inline void write_guest(uint32_t addr, unsigned width, uint64_t value) {
+    if (__builtin_expect(addr < (32u << 20) && !(addr & (width - 1u)), 1)) {
+        switch (width) {
+        case 1: guest_ram_base[addr] = (uint8_t)value; return;
+        case 2: memcpy(guest_ram_base + addr, &value, 2); return;
+        case 4: memcpy(guest_ram_base + addr, &value, 4); return;
+        case 8: memcpy(guest_ram_base + addr, &value, 8); return;
+        }
+    }
+    write_guest_slow(addr, width, value);
+}
+static inline void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
+    if (__builtin_expect(addr < (32u << 20) && !(addr & 15u), 1)) {
+        memcpy(guest_ram_base + addr, &low, 8);
+        memcpy(guest_ram_base + addr + 8, &high, 8);
+        return;
+    }
+    extern void write_guest_quad_slow(uint32_t addr, uint64_t low, uint64_t high);
+    write_guest_quad_slow(addr, low, high);
+}
+#else
 uint64_t read_guest(uint32_t addr, unsigned width);
+void write_guest(uint32_t addr, unsigned width, uint64_t value);
+void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high);
+#endif
 float guest_fadd(float a, float b);
 float guest_fsub(float a, float b);
 float guest_fmul(float a, float b);
@@ -23,8 +64,6 @@ unsigned read_vclip(void);
 void write_vclip(unsigned value);
 float read_vi_reg(void);
 void write_vi_reg(uint32_t bits);
-void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high);
-void write_guest(uint32_t addr, unsigned width, uint64_t value);
 void store_zero(uint32_t addr, unsigned size);
 void merge_unaligned(uint32_t addr, unsigned reg, unsigned width, int left, int store);
 unsigned guest_irq_status(void);

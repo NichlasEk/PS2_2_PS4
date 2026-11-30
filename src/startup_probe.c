@@ -18,6 +18,7 @@ extern void present_movie_frame(unsigned stack);
 extern uint64_t read_device(unsigned addr, unsigned width);
 extern void write_device(unsigned addr, unsigned width, uint64_t value);
 static unsigned char *ram;
+unsigned char *guest_ram_base;
 #else
 static unsigned char ram[RAM_SIZE];
 #endif
@@ -50,18 +51,8 @@ extern void timer2_write(unsigned addr, unsigned value);
 extern unsigned long long deliver_timer2(void *regs);
 static unsigned timer_reads, timer_mode, active_block, device_touched;
 
-uint64_t read_guest(uint32_t addr, unsigned width) {
+uint64_t read_guest_slow(uint32_t addr, unsigned width) {
     uint64_t value = 0;
-    // Ordinary EE loads dominate. Fixed sizes let the compiler emit one load
-    // and avoid the generic address decoder and variable-length memcpy.
-    if (addr < RAM_SIZE && !(addr & (width - 1u))) {
-        switch (width) {
-        case 1: return ram[addr];
-        case 2: { uint16_t v; memcpy(&v, ram + addr, 2); return v; }
-        case 4: { uint32_t v; memcpy(&v, ram + addr, 4); return v; }
-        case 8: memcpy(&value, ram + addr, 8); return value;
-        }
-    }
     if ((addr & 0xe0000000u) == 0xa0000000u) addr &= 0x1fffffffu;
     if (addr == 0x10001810 && width == 4) {
         ++timer_reads;
@@ -84,15 +75,7 @@ uint64_t read_guest(uint32_t addr, unsigned width) {
     return value;
 }
 
-void write_guest(uint32_t addr, unsigned width, uint64_t value) {
-    if (addr < RAM_SIZE && !(addr & (width - 1u))) {
-        switch (width) {
-        case 1: ram[addr] = (uint8_t)value; return;
-        case 2: memcpy(ram + addr, &value, 2); return;
-        case 4: memcpy(ram + addr, &value, 4); return;
-        case 8: memcpy(ram + addr, &value, 8); return;
-        }
-    }
+void write_guest_slow(uint32_t addr, unsigned width, uint64_t value) {
     if ((addr & 0xe0000000u) == 0xa0000000u) addr &= 0x1fffffffu;
     if ((addr >= 0x10000000u && addr < 0x14000000u) ||
         (addr >= 0x70000000u && addr < 0x70004000u)) {
@@ -438,6 +421,7 @@ int main(void) {
 #endif
 #ifdef PS2RECOMP_KERNEL
     ram = allocate_guest_memory();
+    guest_ram_base = ram;
     if (!ram) return 1;
 #endif
     // Seed guest state to distinguish initialization from a no-op.
