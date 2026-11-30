@@ -402,19 +402,31 @@ int main(void) {
     for (unsigned i = 0; i < RAM_SIZE; ++i)
         if (ram[i] != ((i >= begin && i < end) ? 0 : 0xa5)) return 1;
     FILE *report = stdout;
-#ifdef STARTUP_PS4
+#if defined(STARTUP_PS4) || defined(__ORBIS__)
     report = fopen("/data/gradius-v-startup.log", "w");
-    if (!report) return 1;
+    if (!report) report = stdout;
 #endif
     fprintf(report, "Startup verified: PC=0x%08x syscall=0x%02x cleared=%u bytes\n",
            pc, (unsigned)r[3].low, stored);
+    fflush(report);
 #ifdef PS2RECOMP_KERNEL
     // The marker belongs to the entry-block test. Restore the runtime's
     // zero-filled RAM before loading the ELF and entering the EE kernel.
     memset(ram, 0, RAM_SIZE);
     int compare_test = argc == 4 && strcmp(argv[3], "--timer-compare") == 0;
+#ifdef __ORBIS__
+    const char *image_path = (argc >= 2 && argv[1] && argv[1][0]) ? argv[1] : "/app0/kernel-image.bin";
+    const char *disc_path  = (argc >= 3 && argv[2] && argv[2][0]) ? argv[2] : "/app0/GRADIUS_V.iso";
+    if (!mount_guest_disc(disc_path)) {
+        fprintf(report, "PS4: failed to mount disc at %s\n", disc_path);
+        fflush(report);
+        return 1;
+    }
+    FILE *image = fopen(image_path, "rb");
+#else
     if ((argc != 3 && !compare_test) || !mount_guest_disc(argv[2])) return 1;
     FILE *image = fopen(argv[1], "rb");
+#endif
     size_t initialized = begin - 0x100000;
     if (!image || fread(ram + 0x100000, 1, initialized, image) != initialized ||
         fgetc(image) != EOF || ferror(image)) return 1;

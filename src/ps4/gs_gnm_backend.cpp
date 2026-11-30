@@ -155,8 +155,11 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   static constexpr size_t kAlign = 0x200000;
   static constexpr size_t kFbStride =
       (kScreenW * kScreenH * 4 + kAlign - 1) & ~(kAlign - 1);
+  static constexpr unsigned kSceneSlots = 4u;
+  static constexpr unsigned kDcbSlots = 16u;
+  static constexpr size_t kDcbSlotBytes = 0x1000u; // 4 KiB per DCB slot
   static constexpr size_t kTotalBytes =
-      2 * kFbStride + kVramSize + kLutsSize + 2 * kSceneSlotSize + kAlign;
+      2 * kFbStride + kVramSize + kLutsSize + kSceneSlots * kSceneSlotSize + kAlign;
 
   mutable std::mutex mutex_;
   int handle_ = -1;
@@ -164,13 +167,15 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   void *mapping_ = nullptr;
   uint8_t *vramPtr_ = nullptr;
   uint8_t *lutsPtr_ = nullptr;
-  uint8_t *sceneSlot_[2]{};
+  uint8_t *sceneSlot_[kSceneSlots]{};
   uint8_t *rasterShaderMem_ = nullptr;
   uint8_t *scanoutShaderMem_ = nullptr;
   uint32_t *ct32ScanoutLut_ = nullptr;
-  uint32_t *dcbSlot_[2]{};
+  uint32_t *dcbSlot_[kDcbSlots]{};
   bool initialized_ = false;
   uint32_t flipSequence_ = 0;
+  uint32_t sceneCursor_ = 0;
+  uint32_t dcbCursor_ = 0;
 
   // CPU-side CLUT state
   uint16_t clutRam_[512]{};
@@ -264,15 +269,15 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     void *buffers[2] = {base, base + kFbStride};
     vramPtr_ = base + 2 * kFbStride;
     lutsPtr_ = vramPtr_ + kVramSize;
-    sceneSlot_[0] = lutsPtr_ + kLutsSize;
-    sceneSlot_[1] = sceneSlot_[0] + kSceneSlotSize;
-    uint8_t *aux = sceneSlot_[1] + kSceneSlotSize;
+    for (unsigned i = 0; i < kSceneSlots; ++i)
+      sceneSlot_[i] = lutsPtr_ + kLutsSize + i * kSceneSlotSize;
+    uint8_t *aux = lutsPtr_ + kLutsSize + kSceneSlots * kSceneSlotSize;
 
     rasterShaderMem_ = aux;
     scanoutShaderMem_ = aux + 0x10000;
     ct32ScanoutLut_ = reinterpret_cast<uint32_t *>(aux + 0x20000);
-    dcbSlot_[0] = reinterpret_cast<uint32_t *>(aux + 0x30000);
-    dcbSlot_[1] = reinterpret_cast<uint32_t *>(aux + 0x38000);
+    for (unsigned i = 0; i < kDcbSlots; ++i)
+      dcbSlot_[i] = reinterpret_cast<uint32_t *>(aux + 0x30000 + i * kDcbSlotBytes);
 
     GSMem::InitLookupTables();
     memcpy(lutsPtr_ + 0x000000u, &GSMem::PageTableC32, sizeof(GSMem::PageTableC32));
@@ -455,19 +460,19 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   void flushRasterOnlyLocked() {
     if (!initialized_ || prims_.empty())
       return;
-    const unsigned slot = flipSequence_ % 2u;
-    uint8_t *scene = sceneSlot_[slot];
+    uint8_t *scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
     if (!binSceneLocked(scene)) {
       prims_.clear();
       clutPool_.clear();
       lastClutGen_ = 0;
       return;
     }
-    Pm4Builder pm4{dcbSlot_[slot], 0};
+    uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
+    Pm4Builder pm4{dcb, 0};
     emitRasterDispatchLocked(pm4, scene);
     pm4.computeBarrier();
 
-    void *dcbAddrs[1] = {dcbSlot_[slot]};
+    void *dcbAddrs[1] = {dcb};
     uint32_t dcbSizes[1] = {pm4.count * 4u};
     sceGnmFlushGarlic();
     sceGnmSubmitCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr);
@@ -929,18 +934,19 @@ public:
   }
 
   PresentationFrame Present(const GSPresentationRequest &req) override {
-    std::lock_guard<std::mutex> lock(mutex_);
+    std::unique_lock<std::mutex> lock(mutex_);
     PresentationFrame out{};
     if (!initialized_)
       return out;
 
     const uint32_t seq = ++flipSequence_;
-    const unsigned slot = (seq - 1u) % 2u;
-    uint8_t *scene = sceneSlot_[slot];
+    const unsigned fbSlot = (seq - 1u) % 2u;
+    uint8_t *scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
 
     const bool hasPrims = !prims_.empty() && binSceneLocked(scene);
 
-    Pm4Builder pm4{dcbSlot_[slot], 0};
+    uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
+    Pm4Builder pm4{dcb, 0};
     if (hasPrims) {
       emitRasterDispatchLocked(pm4, scene);
       pm4.computeBarrier();
@@ -978,7 +984,7 @@ public:
     if (!fbw) fbw = 10u;
 
     const uint64_t fbAddr =
-        reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + slot * kFbStride);
+        reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);
     // Store the 4 scanout parameters at offset 2048*4 = 8192 in the CT32 LUT buffer
     ct32ScanoutLut_[2048u] = fbp * 8192u;
     ct32ScanoutLut_[2049u] = fbw;
@@ -993,11 +999,11 @@ public:
     pm4.dispatchDirect(kTilesX, kTilesY, 1u);
     pm4.prepareFlip();
 
-    void *dcbAddrs[1] = {dcbSlot_[slot]};
+    void *dcbAddrs[1] = {dcb};
     uint32_t dcbSizes[1] = {pm4.count * 4u};
     sceGnmFlushGarlic();
     if (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
-                                          handle_, slot, 1, seq) < 0)
+                                          handle_, fbSlot, 1, seq) < 0)
       return out;
     sceGnmSubmitDone();
 
@@ -1005,16 +1011,22 @@ public:
     clutPool_.clear();
     lastClutGen_ = 0;
 
-    for (unsigned i = 0; i < 3000; ++i) {
+    // Release mutex while waiting for VideoOut flip so the EE thread can
+    // keep submitting the next frame's primitives in parallel.
+    const int videoHandle = handle_;
+    const uint32_t sourceFbp = lastFbp_;
+    lock.unlock();
+
+    for (unsigned i = 0; i < 15000; ++i) {
       OrbisVideoOutFlipStatus st{};
-      if (sceVideoOutGetFlipStatus(handle_, &st) == 0 && st.flipArg == seq) {
+      if (sceVideoOutGetFlipStatus(videoHandle, &st) == 0 && st.flipArg == seq) {
         out.width = kGameW;
         out.height = kGameH;
         out.displayFbp = fbp;
-        out.sourceFbp = lastFbp_;
+        out.sourceFbp = sourceFbp;
         return out;
       }
-      sceKernelUsleep(1000);
+      sceKernelUsleep(200);
     }
     return out;
   }

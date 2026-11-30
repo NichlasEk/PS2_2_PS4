@@ -203,11 +203,15 @@ extern "C" unsigned execute_guest_block(unsigned, void *, float *, float *, uint
 extern "C" unsigned char *guest_ram();
 static unsigned blocks_executed;
 static bool windowed_mode() {
+#ifdef __ORBIS__
+    return true;
+#else
     static const bool enabled = []() {
         const char *env = std::getenv("GRADIUS_WINDOW");
         return env && *env && *env != '0';
     }();
     return enabled;
+#endif
 }
 static std::mutex movie_frame_mutex;
 static std::vector<uint8_t> movie_rgba;
@@ -748,6 +752,27 @@ static void pump_window(PS2Runtime& runtime) {
             new_frame = true;
         }
     }
+#ifdef __ORBIS__
+    if (new_frame) {
+        runtime.gs().latchHostPresentationFrame();
+        ++fps_frames;
+    } else {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const auto fps_ms = std::chrono::duration_cast<std::chrono::milliseconds>(now - fps_window_start).count();
+    if (fps_ms >= 2000) {
+        display_fps = (static_cast<double>(fps_frames) * 1000.0) / static_cast<double>(fps_ms);
+        static FILE *ps4_fps_log = nullptr;
+        if (!ps4_fps_log) ps4_fps_log = std::fopen("/data/gradius-v-fps.log", "w");
+        if (ps4_fps_log) {
+            std::fprintf(ps4_fps_log, "fps=%.1f frames=%u ms=%lld\n", display_fps, fps_frames, (long long)fps_ms);
+            std::fflush(ps4_fps_log);
+        }
+        fps_frames = 0;
+        fps_window_start = now;
+    }
+    return;
+#else
     uint32_t w = 0, h = 0;
     if (new_frame && copy_display(runtime.gs(), window_rgba, w, h) &&
         w && h && window_rgba.size() == uint64_t(w) * h * 4) {
@@ -943,6 +968,12 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         SetTargetFPS(60);
         {
             const char *async_env = std::getenv("PS2X_GS_ASYNC");
+#ifdef __ORBIS__
+            const char *renderer = std::getenv("GRADIUS_GS");
+            if (!renderer || std::strcmp(renderer, "gnm") == 0) {
+                runtime.gs().setRasterBackend(createPs4GnmBackend());
+            } else
+#endif
             if (!async_env || async_env[0] != '0') {
                 auto backend = std::make_unique<GSCpuBackend>();
                 backend->SetAsync(true);
