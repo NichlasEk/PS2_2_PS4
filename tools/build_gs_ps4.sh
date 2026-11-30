@@ -34,49 +34,7 @@ new_cols = (
 assert old_cols in s, 'columns pattern not found'
 s = s.replace(old_cols, new_cols, 1)
 s = s.replace('thread_local ', 'static ')
-old_tf = '''void GSCpuBackend::TextureFlushNow()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::TextureFlush);
-    m_texturePageCache.Invalidate();
-}'''
-new_tf = '''void GSCpuBackend::TextureFlushNow()
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    uint32_t cachedPage = 0u;
-    const bool hasCached = m_texturePageCache.CachedPage(cachedPage);
-    const bool dirty = hasCached && (!m_texturePageCache.MatchesVram(m_vram) ||
-                       m_pendingWritePages.test((cachedPage / GSMem::TexturePageCache::kPageSize) % 512u));
-    if (!dirty)
-    {
-        if (!m_inflight.active)
-            m_texturePageCache.Invalidate();
-        return;
-    }
-    const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::TextureFlush);
-    m_texturePageCache.Invalidate();
-}'''
-assert old_tf in s, 'TextureFlushNow pattern not found'
-s = s.replace(old_tf, new_tf, 1)
 s = s.replace('constexpr uint64_t kMinParallelPixels = 16384u;', 'constexpr uint64_t kMinParallelPixels = 4096u;', 1)
-old_clut_wait = '''void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
-{
-    std::lock_guard<std::mutex> lock(m_mutex);
-    // The load reads VRAM through the texture cache, which a batch in flight still draws and settles.
-    WaitInFlightUnlocked();'''
-new_clut_wait = '''void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
-{
-    if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
-        return;
-    if (tex0.cld == 0u || tex0.cld == 6u || tex0.cld == 7u)
-        return;
-    std::lock_guard<std::mutex> lock(m_mutex);
-    if ((tex0.cld == 4u && m_clutCbp[0] == tex0.cbp) || (tex0.cld == 5u && m_clutCbp[1] == tex0.cbp))
-        return;
-    // The load reads VRAM through the texture cache, which a batch in flight still draws and settles.
-    WaitInFlightUnlocked();'''
-assert old_clut_wait in s, 'LoadClutNow pattern not found'
-s = s.replace(old_clut_wait, new_clut_wait, 1)
 p.write_text(s)
 PYMT
 # Only the asynchronous Linux producer needs the complete EE memory header.

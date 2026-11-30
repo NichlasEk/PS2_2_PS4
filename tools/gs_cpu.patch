@@ -1,5 +1,5 @@
---- gs_cpu_backend.cpp
-+++ gs_cpu_backend.cpp
+--- a/gs_cpu_backend.cpp
++++ b/gs_cpu_backend.cpp
 @@ -14,6 +14,8 @@
  #include <string>
  #if defined(__ARM_NEON)
@@ -39,7 +39,7 @@
  #else
          uint32_t out = 0u;
          for (uint32_t shift = 0; shift < 32u; shift += 8u)
-@@ -665,19 +683,18 @@
+@@ -665,19 +690,18 @@
          return GSInternal::clampU8(static_cast<int>(dst) + ((delta * static_cast<int>(factor)) / 255));
      }
  
@@ -63,7 +63,37 @@
      }
  }
  
-@@ -1795,7 +1812,7 @@
+@@ -1392,11 +1416,13 @@
+         raster.undo = &m_undoLogs[index];
+         raster.undoPages = &f.kept;
+     }
+-    else
+-    {
+-        raster.trace = const_cast<RasterTrace *>(&f.traces[index]);
+-    }
+-    raster.stats = f.bandStats.empty() ? nullptr : const_cast<RasterStats *>(&f.bandStats[index]);
++    RasterTrace localTrace{};
++    if (!f.tracked)
++    {
++        raster.trace = &localTrace;
++    }
++    RasterStats localStats{};
++    raster.stats = f.bandStats.empty() ? nullptr : &localStats;
+     for (size_t i = 0; i < f.prims.size(); ++i)
+     {
+         // Most primitives miss a given band; skipping them here avoids each one's setup per band.
+@@ -1407,6 +1433,10 @@
+         raster.clut = clutIndex >= 0 ? f.cluts[static_cast<size_t>(clutIndex)].data() : nullptr;
+         DrawPrimitiveRows(f.prims[i], raster);
+     }
++    if (!f.tracked)
++        const_cast<RasterTrace &>(f.traces[index]) = localTrace;
++    if (!f.bandStats.empty())
++        const_cast<RasterStats &>(f.bandStats[index]) = localStats;
+ }
+ 
+ void GSCpuBackend::FinishTracked()
+@@ -1795,7 +1825,7 @@
  {
      // Presentation shows whatever has been drawn; holding the host thread until the guest's backlog
      // drains would only stall the window.
@@ -72,7 +102,38 @@
          return;
      WaitForQueue();
      SyncNow(reason);
-@@ -2461,6 +2478,8 @@
+@@ -1914,7 +1944,13 @@
+ 
+ void GSCpuBackend::LoadClutNow(const GSTex0Reg &tex0, const GSTexClutReg &texclut)
+ {
++    if (!m_vram || (!isFourBitIndexedPsm(tex0.psm) && !isEightBitIndexedPsm(tex0.psm)))
++        return;
++    if (tex0.cld == 0u || tex0.cld == 6u || tex0.cld == 7u)
++        return;
+     std::lock_guard<std::mutex> lock(m_mutex);
++    if ((tex0.cld == 4u && m_clutCbp[0] == tex0.cbp) || (tex0.cld == 5u && m_clutCbp[1] == tex0.cbp))
++        return;
+     // The load reads VRAM through the texture cache, which a batch in flight still draws and settles.
+     WaitInFlightUnlocked();
+     if (!m_pending.empty())
+@@ -2029,6 +2065,16 @@
+ void GSCpuBackend::TextureFlushNow()
+ {
+     std::lock_guard<std::mutex> lock(m_mutex);
++    uint32_t cachedPage = 0u;
++    const bool hasCached = m_texturePageCache.CachedPage(cachedPage);
++    const bool dirty = hasCached && (!m_texturePageCache.MatchesVram(m_vram) ||
++                       m_pendingWritePages.test((cachedPage / GSMem::TexturePageCache::kPageSize) % 512u));
++    if (!dirty)
++    {
++        if (!m_inflight.active)
++            m_texturePageCache.Invalidate();
++        return;
++    }
+     const_cast<GSCpuBackend *>(this)->FlushPendingUnlocked(FlushReason::TextureFlush);
+     m_texturePageCache.Invalidate();
+ }
+@@ -2461,6 +2507,8 @@
  
  __attribute__((always_inline)) inline bool GSCpuBackend::WritePixel(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
  {
@@ -81,7 +142,47 @@
      return WritePixelFor<kAnyTarget, kAnyTarget>(pipe, x, y, z, r, g, b, a, fog);
  }
  
-@@ -3869,6 +3888,32 @@
+@@ -3538,11 +3586,26 @@
+                     axesU[i] = PrepareTextureAxis(texUf, sampler.texW, sampler.wrapU, sampler.minU, sampler.maxU, sampler.linear);
+                     axesV[i] = PrepareTextureAxis(texVf, sampler.texH, sampler.wrapV, sampler.minV, sampler.maxV, sampler.linear);
+                 }
+-                for (int i = 0; i < count; ++i)
++                if (!raster.trackReads)
+                 {
+-                    raster.beginSample(y, xs[i]);
+-                    texels[i] = SampleTextureAxes(sampler, axesU[i], axesV[i]);
+-                    raster.sampled(y, xs[i]);
++                    if (count > 0 && raster.trace)
++                    {
++                        raster.trace->sampled = true;
++                        raster.trace->primitive = raster.primitive;
++                        raster.trace->y = y;
++                        raster.trace->x = xs[count - 1];
++                    }
++                    for (int i = 0; i < count; ++i)
++                        texels[i] = SampleTextureAxes(sampler, axesU[i], axesV[i]);
++                }
++                else
++                {
++                    for (int i = 0; i < count; ++i)
++                    {
++                        raster.beginSample(y, xs[i]);
++                        texels[i] = SampleTextureAxes(sampler, axesU[i], axesV[i]);
++                        raster.sampled(y, xs[i]);
++                    }
+                 }
+                 auto writeChunk = [&](auto frameFormat, auto depthFormat)
+                 {
+@@ -3574,7 +3637,7 @@
+                     const TextureCombineResult color = combineTexture(ctx.tex0, r, g, b, a,
+                                                                       static_cast<uint8_t>(texel & 0xFF), static_cast<uint8_t>((texel >> 8) & 0xFF),
+                                                                       static_cast<uint8_t>((texel >> 16) & 0xFF), static_cast<uint8_t>((texel >> 24) & 0xFF));
+-                    const uint8_t fog = clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2));
++                    const uint8_t fog = state.prim.fge ? clampU8(static_cast<int>(v0.fog * w0 + v1.fog * w1 + v2.fog * w2)) : 255u;
+                     if constexpr (staged)
+                     {
+                         const int k = span.count++;
+@@ -3869,6 +3932,32 @@
              writeDirectPixel(m_uploadCarry.data());
          }
  
@@ -114,7 +215,7 @@
          while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
          {
              writeDirectPixel(data + offset);
-@@ -4128,6 +4173,26 @@
+@@ -4128,6 +4217,26 @@
      const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
      const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
      const uint32_t stride = fbw * 64u * bytesPerPixel;
@@ -141,7 +242,7 @@
  
      for (uint32_t y = 0; y < height; ++y)
      {
-@@ -4277,7 +4342,7 @@
+@@ -4277,7 +4386,7 @@
          if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, true, origin.x, origin.y))
              return false;
  
@@ -150,7 +251,7 @@
          {
              for (const GSFrameReg &candidate : request.contextFrames)
              {
-@@ -4286,7 +4351,7 @@
+@@ -4286,7 +4395,7 @@
                  std::vector<uint8_t> candidatePixels;
                  if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
                      continue;
