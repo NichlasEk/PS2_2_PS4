@@ -114,6 +114,19 @@ void makeBufferVSharp(uint32_t out[4], uint64_t addr, uint32_t sizeBytes) {
   out[3] = (4u << 0) | (5u << 3) | (6u << 6) | (7u << 9) | (4u << 12) | (4u << 15);
 }
 
+void makeDisplayTSharp(uint32_t out[8], uint64_t addr, uint32_t width, uint32_t height) {
+  // PS4 GCN 2D Linear Display Image (1280x720 B8G8R8A8_UNORM, ARRAY_LINEAR_ALIGNED=8)
+  // dst_sel = (6=B, 5=G, 4=R, 7=A) so shader's (R,G,B,A) stores as B,G,R,A (A8R8G8B8)
+  out[0] = static_cast<uint32_t>(addr >> 8);
+  out[1] = static_cast<uint32_t>((addr >> 40) & 0xFFull) | (10u << 20) | (0u << 26);
+  out[2] = ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 14);
+  out[3] = (6u << 0) | (5u << 3) | (4u << 6) | (7u << 9) | (8u << 20) | (9u << 28);
+  out[4] = ((width - 1u) & 0x3FFFu) << 13;
+  out[5] = 0u;
+  out[6] = 0u;
+  out[7] = 0u;
+}
+
 void writeShaderWithInfo(uint8_t *dst, const uint8_t *code, size_t codeSize,
                          uint32_t hash0, uint32_t hash1) {
   memcpy(dst, code, codeSize);
@@ -939,7 +952,7 @@ public:
                         static_cast<uint32_t>(scanAddr >> 40)};
     pm4.setShRegCompute(0x20Cu, sPgm, 2);
     uint32_t sRsrc[2] = {
-        (3u << 0) | (3u << 6),
+        (5u << 0) | (4u << 6),
         (16u << 1) | (1u << 7) | (1u << 8) | (1u << 11),
     };
     pm4.setShRegCompute(0x212u, sRsrc, 2);
@@ -966,14 +979,16 @@ public:
 
     const uint64_t fbAddr =
         reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + slot * kFbStride);
+    // Store the 4 scanout parameters at offset 2048*4 = 8192 in the CT32 LUT buffer
+    ct32ScanoutLut_[2048u] = fbp * 8192u;
+    ct32ScanoutLut_[2049u] = fbw;
+    ct32ScanoutLut_[2050u] = originX;
+    ct32ScanoutLut_[2051u] = (originY1 & 0x7FFu) | ((originY2 & 0x7FFu) << 11) | (blendAlp << 22);
+
     uint32_t sUser[16];
-    makeBufferVSharp(sUser + 0, fbAddr, kScreenW * kScreenH * 4u);
-    makeBufferVSharp(sUser + 4, reinterpret_cast<uint64_t>(vramPtr_), kVramSize);
-    makeBufferVSharp(sUser + 8, reinterpret_cast<uint64_t>(ct32ScanoutLut_), 2048u * 4u);
-    sUser[12] = fbp * 8192u;
-    sUser[13] = fbw;
-    sUser[14] = originX;
-    sUser[15] = (originY1 & 0x7FFu) | ((originY2 & 0x7FFu) << 11) | (blendAlp << 22);
+    makeDisplayTSharp(sUser + 0, fbAddr, kScreenW, kScreenH);
+    makeBufferVSharp(sUser + 8, reinterpret_cast<uint64_t>(vramPtr_), kVramSize);
+    makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(ct32ScanoutLut_), 2064u * 4u);
     pm4.setShRegCompute(0x240u, sUser, 16);
     pm4.dispatchDirect(kTilesX, kTilesY, 1u);
     pm4.prepareFlip();

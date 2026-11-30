@@ -44,8 +44,8 @@ Path(sys.argv[3]).write_text(
 print(f"gs_raster_cs: {len(data)} bytes, VGPRBlocks={vgpr_blocks}, SGPRBlocks={sgpr_blocks}, Scratch={scratch}")
 PYBIN
 
-# 2. Assemble PS4 GCN CT32 scanout compute shader
-llvm-mc -arch=amdgcn -mcpu=bonaire -filetype=obj src/ps4/gs_replay/scanout_ct32.s -o "$out/scanout_ct32.o"
+# 2. Assemble PS4 GCN CT32 2D image_store scanout compute shader
+llvm-mc -arch=amdgcn -mcpu=bonaire -filetype=obj src/ps4/gs_replay/scanout_img.s -o "$out/scanout_ct32.o"
 llvm-objcopy -O binary --only-section=.text "$out/scanout_ct32.o" "$out/scanout_ct32.bin"
 python3 - "$out/scanout_ct32.bin" "$out/include/scanout_ct32_bin.inc" <<'PYSH'
 from pathlib import Path
