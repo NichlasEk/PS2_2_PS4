@@ -122,6 +122,71 @@ s = s.replace(old1, new1, 1).replace(old2, new2, 1)
 Path(sys.argv[2]).write_text(s)
 PYES
 
+# Reuse DMA scratch vectors in GradiusPs2Memory.cpp to eliminate per-tile 272 KiB mmap/munmap syscalls on PS4 musl
+python3 - "$rt_build/GradiusPs2Memory.cpp" "$out/gen/GradiusPs2Memory.cpp" <<'PYMEM'
+import sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text()
+old_chain = "                    std::vector<uint8_t> chainBuf;"
+new_chain = "                    static std::vector<uint8_t> chainBuf;\n                    chainBuf.clear();\n                    if (chainBuf.capacity() < (512u << 10)) chainBuf.reserve(512u << 10);"
+old_tag = "        std::vector<uint8_t> tagBytes;"
+new_tag = "        static std::vector<uint8_t> tagBytes;\n        tagBytes.clear();"
+old_data = "        std::vector<uint8_t> data;"
+new_data = "        static std::vector<uint8_t> data;\n        data.clear();"
+assert old_chain in s and old_tag in s and old_data in s, "GradiusPs2Memory DMA vectors not found"
+s = s.replace(old_chain, new_chain, 1).replace(old_tag, new_tag, 1).replace(old_data, new_data, 1)
+Path(sys.argv[2]).write_text(s)
+PYMEM
+
+# Redirect relative memory card paths (e.g. ./mc0.ps2) to writable /data/mc0.ps2 on PS4
+python3 - "$rt_build/GradiusSio2.cpp" "$out/gen/GradiusSio2.cpp" <<'PYSIO'
+import sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text()
+old_att = """    void IopMemoryCard::attach(const std::string &path)
+    {
+        if (path == m_attachedPath)
+            return;
+        close();
+        m_attachedPath = path;
+        m_openFailed = false;
+    }"""
+new_att = """    void IopMemoryCard::attach(const std::string &path)
+    {
+        std::string resolved = path;
+        if (!resolved.empty() && resolved[0] != '/')
+            resolved = "/data/mc0.ps2";
+        if (resolved == m_attachedPath)
+            return;
+        close();
+        m_attachedPath = resolved;
+        m_openFailed = false;
+    }"""
+assert old_att in s, "IopMemoryCard::attach not found"
+s = s.replace(old_att, new_att, 1)
+Path(sys.argv[2]).write_text(s)
+PYSIO
+
+# Pool packet buffers in GifArbiter to eliminate per-tile 272 KiB mmap/munmap syscalls on PS4 musl
+python3 - "$rt/src/lib/gs/ps2_gif_arbiter.cpp" "$out/gen/GradiusGifArbiter.cpp" <<'PYGIF'
+import sys
+from pathlib import Path
+s = Path(sys.argv[1]).read_text()
+s = s.replace("#include <cstring>\n", "#include <cstring>\nstatic std::vector<std::vector<uint8_t>> g_gifBufPool;\n", 1)
+s = s.replace(
+    "    GifArbiterPacket pkt;\n    pkt.pathId = pathId;",
+    "    GifArbiterPacket pkt;\n    if (!g_gifBufPool.empty()) { pkt.data = std::move(g_gifBufPool.back()); g_gifBufPool.pop_back(); }\n    pkt.pathId = pathId;",
+    1
+)
+s = s.replace(
+    "    m_queue.clear();",
+    "    for (auto &pkt : m_queue) { if (pkt.data.capacity() > 0 && g_gifBufPool.size() < 16) { pkt.data.clear(); g_gifBufPool.push_back(std::move(pkt.data)); } }\n    m_queue.clear();",
+    1
+)
+assert "g_gifBufPool" in s
+Path(sys.argv[2]).write_text(s)
+PYGIF
+
 # 3. Compile all sources in parallel using OpenOrbis clang/clang++
 PS4_COMMON="--target=x86_64-pc-freebsd12-elf --sysroot=$sdk -D_GNU_SOURCE -D__ORBIS__ -fPIC -O3 -march=btver2 -ffp-contract=off -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections"
 PS4_CXX="$PS4_COMMON -std=c++20 -nostdinc++ -isystem $sdk/include/c++/v1 -isystem $sdk/include -include $PWD/src/ps4/include/ps4_cxx20_compat.h -DPS2X_ENABLE_IOP_RPC_TRACE=0 -DPS2X_HAS_FFMPEG=0 -DPS2_RUNTIME_LOGS=0"
@@ -179,7 +244,7 @@ IOP_SRCS=(
     "$rt_build/GradiusCdvd.cpp"
     "$rt_build/GradiusIoman.cpp"
     "$rt_build/GradiusIopEmulator.cpp"
-    "$rt_build/GradiusSio2.cpp"
+    "$out/gen/GradiusSio2.cpp"
 )
 for s in "${IOP_SRCS[@]}"; do
     o="$out/obj/iop/$(basename "$s" .cpp).o"
@@ -190,7 +255,7 @@ done
 # --- ps2_runtime (46 files) ---
 RT_SRCS=(
     "$rt/src/lib/game_overrides.cpp"
-    "$rt/src/lib/gs/ps2_gif_arbiter.cpp"
+    "$out/gen/GradiusGifArbiter.cpp"
     "$rt/src/lib/gs/ps2_gs_memory.cpp"
     "$rt/src/lib/gs/gs_frontend.cpp"
     "$rt/src/lib/ps2_audio.cpp"
@@ -230,7 +295,7 @@ RT_SRCS=(
     "$rt/src/lib/Kernel/Syscalls/System.cpp"
     "$rt/src/lib/Kernel/Syscalls/Thread.cpp"
     "$out/gen/GradiusEeScheduler.cpp"
-    "$rt_build/GradiusPs2Memory.cpp"
+    "$out/gen/GradiusPs2Memory.cpp"
     "$rt_build/GradiusVif1.cpp"
     "$rt_build/GradiusAudioStream.cpp"
     "$out/gen/GradiusVu1Unity.cpp"
