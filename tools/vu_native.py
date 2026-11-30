@@ -1,7 +1,7 @@
 """Specialize the pinned VU interpreter for instruction pairs recorded on the local game disc.
 
 The scheduler, numeric operations and the register decoder come from the same
-sources as the interpreter. Only the instruction words and PCs are constants.
+sources as the interpreter. The instruction words are constants and the PC stays dynamic.
 """
 import argparse
 from collections import defaultdict
@@ -46,26 +46,66 @@ def emit_dispatch(profiles, limit):
             if (pc & 7 or not 0 <= pc < 16384 or count < 1 or
                     any(not 0 <= word <= 0xffffffff for word in (lo, hi))):
                 raise ValueError(f'Invalid VU1 instruction profile in {profile}')
-            counts[pc, lo, hi] += count
-    selected = defaultdict(list)
-    for (pc, lo, hi), _ in sorted(counts.items(), key=lambda kv: -kv[1])[:limit]:
-        selected[pc].append((lo, hi))
-    lines = ['if (m_unit == Unit::VU1 && canUseCache) switch (m_state.pc) {']
-    for pc in sorted(selected):
-        lines.append(f'case {pc}u:')
-        for lo, hi in selected[pc]:
-            lines += [f'    if (m_decodedCodeCache[{pc//8}].lower == {lo}u && '
-                      f'm_decodedCodeCache[{pc//8}].upper == {hi}u) {{',
-                      f'        if (!nativeIssue.template operator()<{lo}u, {hi}u>()) goto finished;',
-                      '        if (m_cycle >= budgetEnd || m_stopRequested) goto finished;']
-            if pc + 8 in selected:
-                lines.append(f'        if (m_state.pc == {pc+8}u && {pc+16}u <= codeSize) goto native_{pc+8};')
-            lines.extend(['        continue;', '    }'])
-        lines.append('    break;')
-        if pc + 8 in selected:
-            lines.append(f'native_{pc+8}: ;')
-    lines.append('}')
-    return '\n'.join(lines)
+            counts[hi, lo] += count
+    # Native issue reads the live PC, including for relative branches. Gradius
+    # relocates its microprograms, so rank and bind handlers by both words.
+    words = sorted(sorted(counts, key=counts.get, reverse=True)[:limit])
+    if not words:
+        return '', ''
+    keys = []
+    cases = []
+    for hi, lo in words:
+        label = f'op_{hi:08x}_{lo:08x}'
+        keys.append(f'        {{0x{hi:08x}{lo:08x}ull, &&{label}}},')
+        cases += [label + ':', f'        if (!nativeIssue.template operator()<{lo}u, {hi}u>()) goto finished;',
+                  '        continue;']
+    setup = """
+    struct NativeOpcode { uint64_t words; void *entry; };
+    static const NativeOpcode opcodes[] = {
+""" + '\n'.join(keys) + """
+    };
+    struct Program {
+        const VU1Interpreter *owner = nullptr;
+        uint64_t revision = 0;
+        bool active = false;
+        std::array<void*, kMaxDecodedPairs> entries{};
+    };
+    static thread_local Program program;
+    // Nested callers can execute the ordinary decoder without replacing a
+    // table still used by the outer run. The TLS storage is plain data.
+    const bool native = m_unit == Unit::VU1 && canUseCache && !program.active;
+    struct Release {
+        bool *active;
+        ~Release() { if (active) *active = false; }
+    } release{native ? &program.active : nullptr};
+    if (native) {
+        program.active = true;
+        const auto revision = gradiusCodeRevision.load(std::memory_order_relaxed);
+        if (program.owner != this || program.revision != revision) {
+            program.owner = this;
+            program.revision = revision;
+            program.entries.fill(&&bindOpcode);
+        }
+    }
+"""
+    dispatch = """
+        if (native && !(m_state.pc & 7u) && m_state.pc / 8u < kMaxDecodedPairs)
+            goto *program.entries[m_state.pc / 8u];
+        goto interpret;
+bindOpcode:
+        {
+            const unsigned slot = m_state.pc / 8u;
+            const auto &pair = m_decodedCodeCache[slot];
+            const uint64_t words = (uint64_t(pair.upper) << 32) | pair.lower;
+            const auto end = std::end(opcodes);
+            const auto it = std::lower_bound(std::begin(opcodes), end, words,
+                [](const NativeOpcode &op, uint64_t key) { return op.words < key; });
+            void *entry = it != end && it->words == words ? it->entry : &&interpret;
+            program.entries[slot] = entry;
+            goto *entry;
+        }
+""" + '\n'.join(cases) + '\ninterpret: ;\n'
+    return setup, dispatch
 
 
 def generate(core, vu, profile, limit):
@@ -73,6 +113,13 @@ def generate(core, vu, profile, limit):
     lower = vu / 'ps2_vu1_lower.cpp'
     # Place helpers from both opcode implementations before the specialized run().
     if profile is not None:
+        # Tie bindings to the pinned decoder's rebuild, including resets and
+        # reuse of an interpreter address. Other threads may rebuild a cache.
+        core = ('#include <atomic>\n#include <cstdint>\n'
+                'static std::atomic<std::uint64_t> gradiusCodeRevision{0};\n' + core)
+        anchor = '    m_cachedVuCode = vuCode;'
+        core = core.replace(anchor, '    if (m_unit == Unit::VU1)\n'
+                            '        gradiusCodeRevision.fetch_add(1, std::memory_order_relaxed);\n' + anchor)
         # The destination register and its four lane masks are compile-time constants.
         core = core.replace('void VU1Interpreter::markPairWrites(',
                             '__attribute__((always_inline)) inline void VU1Interpreter::markPairWrites(')
@@ -90,41 +137,13 @@ def generate(core, vu, profile, limit):
     issue_end = core.index('        if (programEnded)\n            break;', issue_start)
     issue = core[issue_start:issue_end].replace('            break;', '            return false;')
     issue = issue.replace('execUpper(', 'executeUpper(').replace('execLower(', 'executeLower(')
-    issue = issue.replace('calculatePairReadyCycle(decoded)', 'readyCycleFor(decoded)')
     issue += '        return !programEnded;\n'
     upper_impl = body(upper.read_text(), 'VU1Interpreter::execUpper(')
     lower_impl = body(lower.read_text(), 'VU1Interpreter::execLower(')
     ops = '''
     auto issue = [&](const DecodedInstructionPair& decoded, auto&& executeUpper,
-                     auto&& executeLower, auto&& readyCycleFor) __attribute__((always_inline)) -> bool {
+                     auto&& executeLower) __attribute__((always_inline)) -> bool {
 ''' + issue + '    };\n'
-    generic_ready = body(core, 'VU1Interpreter::calculatePairReadyCycle(')
-    resources = generic_ready[generic_ready.index('    if (decoded.lowerUsage.pipeline == PipelineFdiv'):]
-    ops += """
-    auto nativeReady = [&](const DecodedInstructionPair& decoded) __attribute__((always_inline)) {
-        uint64_t ready = m_cycle;
-        auto waitFor = [&](const InstructionUsage& usage) __attribute__((always_inline)) {
-            #pragma GCC unroll 2
-            for (unsigned i = 0; i < 2; ++i) {
-                const auto input = usage.vfRead[i];
-                if (i >= usage.vfReadCount || !input.reg) continue;
-                #pragma GCC unroll 4
-                for (unsigned c = 0; c < 4; ++c)
-                    if (input.lanes & laneForComponent(c))
-                        ready = std::max(ready, m_vfReady[input.reg][c]);
-            }
-        };
-        waitFor(decoded.upperUsage);
-        waitFor(decoded.lowerUsage);
-        #pragma GCC unroll 15
-        for (unsigned r = 1; r < 16; ++r)
-            if ((decoded.lowerUsage.viRead | decoded.upperUsage.viRead) & (1u << r))
-                ready = std::max(ready, m_viReady[r]);
-        #pragma GCC unroll 4
-        for (unsigned c = 0; c < 4; ++c)
-            if ((decoded.lowerUsage.accRead | decoded.upperUsage.accRead) & laneForComponent(c))
-                ready = std::max(ready, m_accReady[c]);
-""" + resources + ';\n'
     ops += native_decoder(core, (vu / 'ps2_vu1_detail.h').read_text())
     ops += '''
     auto nativeIssue = [&]<uint32_t lo, uint32_t hi>() __attribute__((noinline)) {
@@ -132,16 +151,16 @@ def generate(core, vu, profile, limit):
         auto upper = [&](uint32_t instr) __attribute__((always_inline)) ''' + upper_impl + ''';
         auto lower = [&](uint32_t instr, uint8_t* vuData, uint32_t dataSize, GS& gs,
                          PS2Memory* memory, uint32_t upperInstr) __attribute__((always_inline)) ''' + lower_impl + ''';
-        return issue(decoded, upper, lower, nativeReady);
+        return issue(decoded, upper, lower);
     };
 '''
     loop = core[start:issue_start]
     i = loop.index('        DecodedInstructionPair fallbackDecoded;')
-    loop = loop[:i] + emit_dispatch(profile, limit) + '\n' + loop[i:]
+    setup, dispatch = emit_dispatch(profile, limit)
+    loop = setup + loop[:i] + dispatch + loop[i:]
     loop += '''
         if (!issue(decoded, [&](uint32_t op){ execUpper(op); },
-                   [&](auto&&... args){ execLower(args...); },
-                   [&](const auto& pair){ return calculatePairReadyCycle(pair); }))
+                   [&](auto&&... args){ execLower(args...); }))
             break;
     }
 finished:

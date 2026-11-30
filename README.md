@@ -93,10 +93,9 @@ Set `GRADIUS_VU_LIMIT` to change that budget.
 The executable is `build/game-ps4/app0/eboot.bin`. Keep it beside its generated
 kernel image, module directory and local disc for shadPS4. Linux CMake accepts
 the same captures as a quoted semicolon-separated `GRADIUS_VU_NATIVE` list and
-uses `GRADIUS_VU_LIMIT` for the combined instruction budget. Counts for identical
-instructions at the same address are summed across captures.
+uses `GRADIUS_VU_LIMIT` for the combined instruction budget. Counts for identical upper and lower words are summed across addresses and captures.
 
-In a Vulkan-enabled build the window uses the GPU by default. Set `GRADIUS_GS=cpu` to select the CPU rasterizer, or `GRADIUS_GS=vulkan` to require Vulkan at startup. The local profile contains disc-derived microinstructions. Keep it and the generated source in the build directory. The compiler specializes the 256 most frequently issued address/instruction combinations and falls back to the interpreter when the microcode at an address differs. Set `-DGRADIUS_VU_NATIVE=` to build the interpreter alone.
+In a Vulkan-enabled build the window uses the GPU by default. Set `GRADIUS_GS=cpu` to select the CPU rasterizer, or `GRADIUS_GS=vulkan` to require Vulkan at startup. The local profile contains disc-derived microinstructions. Keep it and the generated source in the build directory. The default Linux build specializes the 256 most frequently issued instruction pairs. A known pair uses the same handler wherever the game uploads it. Other pairs use the interpreter. Set `-DGRADIUS_VU_NATIVE=` to build the interpreter alone.
 
 With GCC, the specialized VU1 code can also use compiler profile feedback. Keep the same build directory and VU instruction profile for both builds. On the training run, enter the stage to exercise gameplay and close the window normally so GCC writes its counters.
 

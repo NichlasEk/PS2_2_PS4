@@ -325,3 +325,25 @@ Two other designs were tested locally. A sequential hazard table that bypassed s
 Final full-game eboot SHA-256 is 0e718628f557eb4d7edb8d97a21dc042f2932f9619cb10b130fa85dc486dcf01. The prior eboot is preserved at build/vu-deadlines/before.bin. Physical PS4 performance remains unmeasured.
 
 A separate pair of runs skipped the film earlier, entered the same weapon array and held fire with periodic vertical inputs. The observer counted 689 changed images in 30 s (+60–90 s) on the control and 768 on the candidate, or 22.97 and 25.60 images/s. At +85–95 s the averages were 17.0 and 19.7 images/s. The candidate had already reached the bend in the scrolling level in the +80 s screenshot, while the control still showed the preceding corridor. These windows include shots, enemies and explosions. Evidence and the paired screenshot sheet remain in build/vu-deadlines and build/native-movie/combat-{before,final}.
+
+### 2026-11-30 — Reusing VU1 native instructions after microcode relocation
+
+The previous full-game eboot was 0e718628f557eb4d7edb8d97a21dc042f2932f9619cb10b130fa85dc486dcf01. An instrumented run counted VU1 pairs that went through the ordinary interpreter during boot, menu navigation and Stage 1 combat. At the final profile checkpoint there were 119,013,376 misses across 236 address/word combinations. All of their upper and lower words already had compiled handlers at other addresses. The measurements below use executables with that instrumentation removed.
+
+The compiler now combines counts for identical instruction words across addresses. The three existing local profiles supply 661 distinct handlers. A VU1 program binds each visited PC to the handler for its exact upper and lower words, or to the interpreter for an unknown instruction. It invalidates those bindings when the decoded program is rebuilt. The handlers use the actual VU PC for branches. A second change packs the four pending lane masks for a vector register into a 16-bit value. A newer write cancels only overlapping lanes. Lower-half stores update VU memory before the next PATH1 transfer step.
+
+Five alternating Jaguar-target host replay runs gave the following median times for 15 timed passes. Each pair matched the same VU state, VU memory and ordered GIF packet digest.
+
+| Scene | Previous build | Candidate |
+| --- | ---: | ---: |
+| Stage 1 | 231.20 ms | 184.65 ms |
+| Stage 1 effects | 205.93 ms | 160.47 ms |
+| Weapon selection | 236.87 ms | 190.96 ms |
+
+Short slices of all three captures matched the control. A second corpus uploaded different programs made from known arithmetic pairs mixed with PC-relative branches, relocated each program and varied its budget from 1 to 64 cycles. Both runners produced digest 645d5d2ddd8c9a59, with median times of 204.70 and 204.24 ms. Looking up handlers only when a PC is visited avoided the cost of searching all 2,048 slots on each upload. The synthetic one-cycle VU0/VU1 resume corpus also matched at digest 592b39d8dd770995. The host memory, GS and VU suites passed 212 of 214, including XGKICK observing a store before its next qword. The control and candidate have the same two pre-existing FMAC precision failures.
+
+The candidate eboot SHA-256 is cf0333760a0a128fb2e1d390b0e8c3a41b3654c0f9194f1cb78cfeb793b51a48. Local captures, test executables and independent timing records are under build/combat-opt and build/native-movie. The rollback executable is build/vu-deadlines/final.bin.
+
+For the final combat comparison, a single Cordial shadPS4 instance ran at a time with the same automated menu choices, held fire and vertical inputs. The candidate run ended before the control launched. A 60 Hz Wayland observer counted 945 changed pictures in 30 s on the candidate and 764 on the control (+60–90 s from process launch), giving 31.50 versus 25.47 images/s. The +85–95 s window rose from 20.0 to 30.3. In the separate early Stage 1 script the candidate reached 38.59 images/s at +78–95 s, against the previous build's 30.47 in two runs.
+
+The observer also saved low-resolution images about five times per second. Matching a sequence of background images from the curved corridor put the control's +89.95 s view at +81.72 s in the candidate. The following +93.02 s view matched +83.92 s. Screenshots confirm the same scroll landmarks. Counts over fixed wall-clock windows therefore include different game progress. Physical PS4 timing remains open.
