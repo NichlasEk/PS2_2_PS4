@@ -453,7 +453,7 @@ def emit_upper_sse(p, indent: str):
             expr = f'_mm_andnot_ps(_mm_set1_ps(-0.0f), {load_fs()})'
         elif spec == 0x1E: expr = f'_mm_mul_ps({load_fs()}, {load_i()})'
         elif spec == 0x1F:  # CLIP inline
-            return [f'{indent}execClipInline(vf[{fs}], vf[{ft}][3]);'], [], False
+            return [f'{indent}m_cycle = cyc; execClipInline(vf[{fs}], vf[{ft}][3]); slowMode = true;'], [], False
         elif spec == 0x20: expr = f'_mm_add_ps({load_fs()}, {load_q()})'
         elif spec == 0x21: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
         elif spec == 0x22: expr = f'_mm_add_ps({load_fs()}, {load_i()})'
@@ -483,11 +483,11 @@ def emit_upper_sse(p, indent: str):
             if p['upper_direct']:
                 commit.append(f'{indent}_mm_storeu_ps(vf[{write_reg}], uNew);')
             else:
-                commit.append(f'{indent}float *uDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {write_reg}u, {p["u_write"][1]}u);')
-                commit.append(f'{indent}_mm_storeu_ps(uDst, uNew);')
+                commit.append(f'{indent}m_cycle = cyc; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {write_reg}u, {p["u_write"][1]}u);')
+                commit.append(f'{indent}_mm_storeu_ps(uDst, uNew); slowMode = true;')
         else:
-            comp.append(f'{indent}m_state.pc = {p["slot"] * 8}u;')
-            comp.append(f'{indent}execUpper(0x{hi:08x}u);')
+            comp.append(f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = cyc;')
+            comp.append(f'{indent}execUpper(0x{hi:08x}u); slowMode = true;')
         return comp, commit, False
 
     comp = [f'{indent}const __m128 uRes = {expr};']
@@ -506,8 +506,8 @@ def emit_upper_sse(p, indent: str):
         if p['upper_direct']:
             commit.append(f'{indent}{emit_sse_store(f"vf[{write_reg}]", "uRes", dest)}')
         else:
-            commit.append(f'{indent}float *uDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {write_reg}u, {dest}u);')
-            commit.append(f'{indent}_mm_storeu_ps(uDst, uRes);')
+            commit.append(f'{indent}m_cycle = cyc; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {write_reg}u, {dest}u);')
+            commit.append(f'{indent}_mm_storeu_ps(uDst, uRes); slowMode = true;')
     return comp, commit, False
 
 
@@ -542,9 +542,9 @@ def emit_lower_inline(p, indent: str):
         if p['lower_direct']:
             return [f'{indent}{emit_sse_store(f"vf[{l_reg}]", val_expr, dest)}']
         return [
-            f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {l_reg}u, {dest}u);',
+            f'{indent}m_cycle = cyc; float *lDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {l_reg}u, {dest}u);',
             f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));',
-            f'{indent}{emit_sse_store("lDst", val_expr, dest)}',
+            f'{indent}{emit_sse_store("lDst", val_expr, dest)} slowMode = true;',
         ]
 
     if hi7 == 0x00:  # LQ
@@ -581,7 +581,7 @@ def emit_lower_inline(p, indent: str):
     if hi7 == 0x10:  # FCEQ
         return [f'{indent}vi[1] = ((m_state.clip & 0xFFFFFFu) == 0x{imm24:x}u) ? 1 : 0;']
     if hi7 == 0x11:  # FCSET
-        return [f'{indent}queueFcset(0x{imm24:x}u);']
+        return [f'{indent}m_cycle = cyc; queueFcset(0x{imm24:x}u); slowMode = true;']
     if hi7 == 0x12:  # FCAND
         return [f'{indent}vi[1] = ((m_state.clip & 0x{imm24:x}u) != 0u) ? 1 : 0;']
     if hi7 == 0x13:  # FCOR
@@ -682,18 +682,18 @@ def emit_lower_inline(p, indent: str):
             if spec == 0x69:  # XITOP
                 return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.itop & 0x3FFu);'] if vit else []
             if spec == 0x6C:  # XGKICK
-                return [f'{indent}startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}])));']
+                return [f'{indent}m_cycle = cyc; startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}]))); slowMode = true;']
 
-    # Fallback to execLower for DIV/SQRT/RSQRT/WAITQ/XGKICK/EFU/R*/etc.
-    lines = [f'{indent}m_state.pc = {p["slot"] * 8}u;']
+    # Fallback to execLower for DIV/SQRT/RSQRT/EFU/R*/etc.
+    lines = [f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = cyc;']
     if l_reg != 0 and not p['lower_direct']:
         lines.append(f'{indent}const __m128 lSaved = _mm_loadu_ps(vf[{l_reg}]);')
         lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u);')
-        lines.append(f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {l_reg}u, {l_lanes}u);')
+        lines.append(f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {l_reg}u, {l_lanes}u);')
         lines.append(f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));')
-        lines.append(f'{indent}_mm_storeu_ps(vf[{l_reg}], lSaved);')
+        lines.append(f'{indent}_mm_storeu_ps(vf[{l_reg}], lSaved); slowMode = true;')
     else:
-        lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u);')
+        lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u); slowMode = true;')
     return lines
 
 
@@ -742,32 +742,45 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('        float (*const vf)[4] = m_state.vf;')
     out.append('        int32_t *const vi = m_state.vi;')
     out.append('        float *const acc = m_state.acc;')
-    out.append('        uint32_t executed = 0u;')
+    out.append('        uint64_t cyc = m_cycle;')
+    out.append('        const uint64_t cycLimit = cyc + maxCycles;')
     out.append('        uint32_t targetSlot = m_state.pc >> 3;')
-    out.append('        auto advanceSlow = [&]() __attribute__((noinline)) {')
+    out.append('        auto checkSlow = [&]() __attribute__((always_inline)) -> bool {')
+    out.append('            uint32_t dw; std::memcpy(&dw, masks.due.data(), 4u);')
+    out.append('            return (dw | masks.efu | static_cast<uint32_t>(m_fdiv.valid) | static_cast<uint32_t>(m_xgkick.active)) != 0u;')
+    out.append('        };')
+    out.append('        bool slowMode = checkSlow();')
+    out.append('        auto advanceSlow = [&]() __attribute__((noinline)) -> bool {')
     out.append('            uint32_t dw; std::memcpy(&dw, masks.due.data(), 4u);')
     out.append('            if (__builtin_expect((dw | masks.efu | static_cast<uint32_t>(m_fdiv.valid)) != 0u, 0))')
     out.append('                commitReadyPipelines();')
     out.append('            if (m_xgkick.active) progressXgkick();')
+    out.append('            return checkSlow();')
     out.append('        };')
     out.append('        auto stallUntil = [&](uint64_t readyCycle) __attribute__((noinline)) {')
+    out.append('            m_cycle = cyc;')
     out.append('            while (m_cycle < readyCycle) {')
     out.append('                ++m_cycle;')
     out.append('                commitReadyPipelines();')
     out.append('                if (m_xgkick.active) progressXgkick();')
     out.append('            }')
+    out.append('            cyc = m_cycle;')
+    out.append('            slowMode = checkSlow();')
     out.append('        };')
     out.append('        auto stallVf = [&](unsigned hz) __attribute__((noinline)) {')
-    out.append('            const unsigned rel = ((hz | (hz << 16)) >> (4u * (m_cycle & 3u))) & 0xffffu;')
-    out.append('            const uint64_t tgt = m_cycle + (31u - static_cast<unsigned>(__builtin_clz(rel))) / 4u;')
+    out.append('            const unsigned rel = ((hz | (hz << 16)) >> (4u * (cyc & 3u))) & 0xffffu;')
+    out.append('            const uint64_t tgt = cyc + (31u - static_cast<unsigned>(__builtin_clz(rel))) / 4u;')
     out.append('            stallUntil(tgt);')
     out.append('        };')
     out.append('        auto stallEfu = [&]() __attribute__((noinline)) {')
+    out.append('            m_cycle = cyc;')
     out.append('            while (masks.efu != 0u) {')
     out.append('                ++m_cycle;')
     out.append('                commitReadyPipelines();')
     out.append('                if (m_xgkick.active) progressXgkick();')
     out.append('            }')
+    out.append('            cyc = m_cycle;')
+    out.append('            slowMode = checkSlow();')
     out.append('        };')
     out.append('        auto execClipInline = [&](const float *v, float w) __attribute__((always_inline)) {')
     out.append('            uint32_t wb; std::memcpy(&wb, &w, 4u);')
@@ -782,11 +795,14 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('            queueClip(fl);')
     out.append('        };')
     out.append('        auto stallXgkick = [&]() __attribute__((noinline)) {')
+    out.append('            m_cycle = cyc;')
     out.append('            while (m_xgkick.active) {')
     out.append('                ++m_cycle;')
     out.append('                commitReadyPipelines();')
     out.append('                progressXgkick();')
     out.append('            }')
+    out.append('            cyc = m_cycle;')
+    out.append('            slowMode = checkSlow();')
     out.append('        };')
     out.append('        auto updateFlagsSse = [&](__m128 v, uint8_t dest, bool directFlag) {')
     out.append('            alignas(16) float tmp[4];')
@@ -809,16 +825,14 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('                const uint32_t cur = status & 0xFu;')
     out.append('                m_state.status = (m_state.status & 0xFF0u) | cur | (cur << 6);')
     out.append('            } else {')
-    out.append('                auto &entry = m_flagPipeline[masks.flagSlot(m_cycle)];')
+    out.append('                auto &entry = m_flagPipeline[masks.flagSlot(cyc)];')
     out.append('                entry.mac = mac; entry.status = status; entry.extraSticky = 0u;')
-    out.append('                entry.writesMac = true; entry.writesStatus = true;')
+    out.append('                entry.writesMac = true; entry.writesStatus = true; slowMode = true;')
     out.append('            }')
     out.append('        };')
     out.append('#define FAST_ADVANCE() do { \\')
-    out.append('            ++m_cycle; ++executed; \\')
-    out.append('            uint32_t dueWord; std::memcpy(&dueWord, masks.due.data(), 4u); \\')
-    out.append('            if (__builtin_expect((dueWord | static_cast<uint32_t>(m_fdiv.valid) | static_cast<uint32_t>(m_xgkick.active)) != 0u, 0)) \\')
-    out.append('                advanceSlow(); \\')
+    out.append('            ++cyc; \\')
+    out.append('            if (__builtin_expect(slowMode, 0)) { m_cycle = cyc; slowMode = advanceSlow(); } \\')
     out.append('        } while (0)')
     out.append('        goto dispatch_target;')
     out.append('')
@@ -835,7 +849,7 @@ def emit_program_lambda(prog_hash: int, pairs: list):
                 out.append('            {')
                 out += emit_pair_body(pairs[s + 1], '                ')
                 out.append('            }')
-            out.append(f'            m_state.pc = {(s + 2) * 8}u;')
+            out.append(f'            m_cycle = cyc; m_state.pc = {(s + 2) * 8}u;')
             out.append('            programEnded = true;')
             out.append('            return true;')
             out.append('        }')
@@ -885,7 +899,7 @@ def emit_program_lambda(prog_hash: int, pairs: list):
                 out.append('            }')
 
             if hi7 in (0x24, 0x25):
-                out.append('            if (__builtin_expect(executed >= maxCycles, 0)) { m_state.pc = jTarget * 8u; return true; }')
+                out.append('            if (__builtin_expect(cyc >= cycLimit, 0)) { m_cycle = cyc; m_state.pc = jTarget * 8u; return true; }')
                 out.append('            targetSlot = jTarget;')
                 out.append('            goto dispatch_target;')
             else:
@@ -895,19 +909,19 @@ def emit_program_lambda(prog_hash: int, pairs: list):
                     clear_ft = '' if (s + 2 < n and pairs[s + 2]['l_br']) else 'm_viBranchBackupValid = false; '
                     if hi7 in (0x20, 0x21):
                         if tgt <= s:
-                            out.append(f'            if (__builtin_expect(executed >= maxCycles, 0)) {{ m_state.pc = {tgt * 8}u; return true; }}')
+                            out.append(f'            if (__builtin_expect(cyc >= cycLimit, 0)) {{ m_cycle = cyc; m_state.pc = {tgt * 8}u; return true; }}')
                         out.append(f'            {clear_tgt}goto L_{tgt:04x};')
                     else:
                         if tgt <= s:
-                            out.append(f'            if (taken) {{ if (__builtin_expect(executed >= maxCycles, 0)) {{ m_state.pc = {tgt * 8}u; return true; }} {clear_tgt}goto L_{tgt:04x}; }}')
+                            out.append(f'            if (taken) {{ if (__builtin_expect(cyc >= cycLimit, 0)) {{ m_cycle = cyc; m_state.pc = {tgt * 8}u; return true; }} {clear_tgt}goto L_{tgt:04x}; }}')
                         else:
                             out.append(f'            if (taken) {{ {clear_tgt}goto L_{tgt:04x}; }}')
                         if s + 2 < n:
                             out.append(f'            {clear_ft}goto L_{s + 2:04x};')
                         else:
-                            out.append(f'            m_state.pc = {(s + 2) * 8}u; return false;')
+                            out.append(f'            m_cycle = cyc; m_state.pc = {(s + 2) * 8}u; return false;')
                 else:
-                    out.append(f'            m_state.pc = {tgt * 8}u; return false;')
+                    out.append(f'            m_cycle = cyc; m_state.pc = {tgt * 8}u; return false;')
             out.append('        }')
             continue
 
@@ -915,14 +929,14 @@ def emit_program_lambda(prog_hash: int, pairs: list):
         out += emit_pair_body(p, '            ')
         out.append('        }')
 
-    out.append(f'        m_state.pc = {n * 8}u;')
+    out.append(f'        m_cycle = cyc; m_state.pc = {n * 8}u;')
     out.append('        return false;')
     out.append('dispatch_target:')
     out.append('        switch (targetSlot) {')
     for s in range(n):
         clr = '' if pairs[s]['l_br'] else 'm_viBranchBackupValid = false; '
         out.append(f'        case 0x{s:04x}u: {clr}goto L_{s:04x};')
-    out.append('        default: m_state.pc = targetSlot * 8u; return false;')
+    out.append('        default: m_cycle = cyc; m_state.pc = targetSlot * 8u; return false;')
     out.append('        }')
     out.append('#undef FAST_ADVANCE')
     out.append('    };')
