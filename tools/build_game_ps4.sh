@@ -79,7 +79,7 @@ if [[ -f "$VU_PROFILE" ]]; then
     # Each additional argument is an independent local scene capture.
     for capture in "${@:2}"; do profile_args+=(--profile "$capture"); done
     echo "Generating native VU1 from profile: $VU_PROFILE"
-    python3 "$PWD/tools/vu_native.py" "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu" "$out/gen/GradiusVu1Unity.cpp" "${profile_args[@]}" --limit "${GRADIUS_VU_LIMIT:-256}"
+    python3 "$PWD/tools/vu_native.py" "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu" "$out/gen/GradiusVu1Unity.cpp" "${profile_args[@]}" --limit "${GRADIUS_VU_LIMIT:-2048}"
 else
     cat > "$out/gen/GradiusVu1Unity.cpp" <<EOF
 #include "$out/gen/GradiusVu1Core.cpp"

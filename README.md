@@ -83,11 +83,13 @@ November 30 experiment, use the following commands after generating the runtime
 and EE sources with the Linux build above.
 
 ```sh
-GRADIUS_VU_PROFILE="$PWD/build/native/stage.profile" GRADIUS_VU_LIMIT=512 \
+GRADIUS_VU_PROFILE="$PWD/build/native/stage.profile" \
     bash tools/build_game_ps4.sh /path/to/GRADIUS_V.iso \
     build/astra-perf/weapon-array.profile build/astra-perf/effects.profile
 ```
 
+The PS4 build specializes up to 2,048 profiled instruction pairs by default.
+Set `GRADIUS_VU_LIMIT` to change that budget.
 The executable is `build/game-ps4/app0/eboot.bin`. Keep it beside its generated
 kernel image, module directory and local disc for shadPS4. Linux CMake accepts
 the same captures as a quoted semicolon-separated `GRADIUS_VU_NATIVE` list and
