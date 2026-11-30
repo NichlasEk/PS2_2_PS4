@@ -396,3 +396,35 @@ The same automated Stage 1 combat route ran serially in Cordial shadPS4 under Wa
 At the last matched Stage 1 landmark, the handoff and first candidate arrived at 93.09 and 92.42 s. The relinked control and second candidate arrived at 93.10 and 92.56 s. The full-game gains are smaller than the code-size reduction, and the relinked control was faster over the +80–90 s window. The tested PS4 eboot SHA-256 is cb442b90687c365663b34aa26fbee268bb829a7eebcc92afc5c9773f6c38de1d. The original handoff eboot is preserved at build/vu-blocks/control.bin (89db841e4b75e39bd4b2123b902f38cf0c18cd318736351591a7f6bfcb696de8). Physical PS4 and FMV timing remain unmeasured in this pass.
 
 A third run continued to +150 s with more firing and movement after +95 s. It measured 46.47 changed images/s at +60–90 s and 40.9 at +85–95 s. Across all three runs the whole-window result overlaps the controls. The two combat views at +100 and +140 s show the ring encounter continuing. Enabling the existing unknown-overlay dump in the private shadPS4 data directory after +95 s produced no new microcode dump through the end of this route.
+
+## Stage 1 ring microcode and VU pipeline deadlines (2026-11-30)
+
+The control is commit 1f01882. Sampling the EE thread during +83–94 s of the Stage 1 combat route attributed 23.26% of its CPU samples to per-pair native fallback handlers. A diagnostic build recorded the full resident VU1 code both on unknown image hashes and on exits from known control-flow graphs. The old matcher accepted the weapon-selection prefix of the ring program. Calls entering at 0x80 could subsequently jump to 0x20a8, beyond that prefix.
+
+The generator now reconstructs nine observed 16 KiB VU1 images from the local SLUS-20712 EE load segment. Five additional dumps from the diagnostic run matched this reconstruction byte for byte. One contains the longer ring program and four are intermediate uploads. The fragment recipe is gated by the full segment SHA-256. The runtime checks the full resident microcode on decoder cache revision changes. Explicit captures remain supported, and the PS4 build can generate the known programs from the segment alone. A host build generated without any profile or captures reproduced the profiled build's full ring replay digest.
+
+The recompiler schedules the next pipeline check at the earliest pending flag, VF or Q result. VI, EFU and active XGKICK still get per-cycle service. On the profiled combat route, EE thread CPU usage fell from 10.66 to 9.37 CPU seconds during the same 11-second wall-clock window. Scene progress differs within this window.
+
+| Host replay, 15 passes | Nine images with per-cycle slow check (ms) | Nine images with deadline (ms) |
+| --- | ---: | ---: |
+| Stage 1 | 38.338 | 32.737 |
+| Stage 1 effects | 35.275 | 30.497 |
+| Weapon selection | 33.050 | 30.446 |
+| Ring combat | 66.615 | 57.389 |
+
+The three existing scenes used five alternating pinned runs and ring combat used seven. The original build took 77.754 ms on the ring replay. On the 256 captured calls, all 1,950 ordered GIF packets and all 4 MiB of post-call VU data RAM from the selected build match the ordinary interpreter byte for byte. The original build differed in its packet stream and in 4,627 data RAM bytes. Across the 256 serialized VU states, 844 bytes still differ from the interpreter. The deadline build matches the nine-image per-cycle build on the complete captured output and state. Full and 1–64-cycle replays of the three older scenes, the interior-entry corpus and the unknown-overlay fallback corpus retained their control digests. Both new builds pass 211/214 memory, GS and VU tests, with the same three known FMAC flag/normalization failures as the control.
+
+The full-game test uses the same timed input on serial Wayland shadPS4 runs. Rates count changed images at the 60 Hz observer. The A runs include EE sampling. The B runs measure playback without sampling. The first deadline run used a relinked eboot. All allocated ELF sections matched the normal full build, which was used for the second deadline run.
+
+| Build | +60–70 s | +70–80 s | +80–90 s | +60–90 s | +85–95 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Control A | 56.4 | 49.8 | 40.8 | 49.00 | 45.3 |
+| Control B | 56.4 | 48.6 | 36.5 | 47.17 | 42.2 |
+| Nine images, per-cycle A | 59.2 | 52.8 | 52.5 | 54.83 | 55.0 |
+| Nine images, per-cycle B | 58.1 | 54.0 | 54.6 | 55.57 | 53.5 |
+| Nine images, deadline A | 58.1 | 54.3 | 54.2 | 55.53 | 54.1 |
+| Nine images, deadline B | 59.0 | 55.1 | 53.7 | 55.93 | 50.7 |
+
+The B run reached the ring backdrop and enemy formation seen at +93.00 s in the control at +87.68 s. Between the matching +79.93 and +93.00 s control landmarks the rates were 38.66 and 51.58 changed images/s respectively. In the A runs the last landmark moved from +92.96 to +88.80 s. Some intermediate image correlations matched the wrong sequence, so only visually matched endpoints were used. Most of the full-game improvement comes from recognizing the complete ring program. The deadline build is faster in all four host replays and slightly faster in the full 30-second gameplay window. The per-cycle build recorded a higher rate in the last ten seconds.
+
+Selected full-build eboot SHA-256 is facd06d7a5fd6ac2fc07b2c195e746111b38aeaffcb10cdaa857eb91328e70aa. The original eboot is preserved at build/phase60/control.bin. The latest profile also shows the VIF1 command processor consuming 4.7% of EE CPU samples, including the general UNPACK loop's per-vector integer divide. The route measured gameplay in shadPS4. Physical PS4 and FMV performance remain unmeasured.

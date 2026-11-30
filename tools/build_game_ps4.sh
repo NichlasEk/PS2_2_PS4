@@ -67,31 +67,24 @@ vals = ", ".join(f"0x{b:02x}" for b in data)
 Path(sys.argv[2]).write_text(f"static const uint8_t kScanoutRgbaBin[{len(data)}] = {{{vals}}};\n")
 PYSH2
 
-# 2. Generate patched VU1 unity build (with static native VU1 when profile is available) + PS4-patched GS CPU backend
+# 2. Compile known VU1 programs, specialize additional profiled pairs, and patch the GS CPU backend.
 patch --silent --output "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu/ps2_vu1_core.cpp" tools/vu1_core_fast.patch
 VU_PROFILE="${GRADIUS_VU_PROFILE:-$PWD/build/native/stage.profile}"
 if [[ ! -f "$VU_PROFILE" && ( $# -gt 1 || -n ${GRADIUS_VU_PROFILE:-} ) ]]; then
     echo "Missing requested VU1 profile: $VU_PROFILE" >&2
     exit 1
 fi
+profile_args=(--recomp-kernel-image "$PWD/build/kernel-image.bin")
 if [[ -f "$VU_PROFILE" ]]; then
-    profile_args=(--profile "$VU_PROFILE")
-    # Each additional argument is an independent local scene capture.
+    profile_args+=(--profile "$VU_PROFILE")
     for capture in "${@:2}"; do profile_args+=(--profile "$capture"); done
-    for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin" "$PWD"/build/native/vu1_miss_*.vu1; do
-        if [[ -f "$rc_cap" ]]; then
-            profile_args+=(--recomp-capture "$rc_cap")
-        fi
-    done
-    echo "Generating native VU1 from profile: $VU_PROFILE"
-    python3 "$PWD/tools/vu_native.py" "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu" "$out/gen/GradiusVu1Unity.cpp" "${profile_args[@]}" --limit "${GRADIUS_VU_LIMIT:-2048}"
-else
-    cat > "$out/gen/GradiusVu1Unity.cpp" <<EOF
-#include "$out/gen/GradiusVu1Core.cpp"
-#include "$rt/src/lib/vu/ps2_vu1_upper.cpp"
-#include "$rt/src/lib/vu/ps2_vu1_lower.cpp"
-EOF
 fi
+for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin" "$PWD"/build/native/vu1_miss_*.vu1; do
+    if [[ -f "$rc_cap" ]]; then
+        profile_args+=(--recomp-capture "$rc_cap")
+    fi
+done
+python3 "$PWD/tools/vu_native.py" "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu" "$out/gen/GradiusVu1Unity.cpp" "${profile_args[@]}" --limit "${GRADIUS_VU_LIMIT:-2048}"
 patch --silent --output "$out/gen/GradiusGsCpuBackend.cpp" "$rt/src/lib/gs/gs_cpu_backend.cpp" tools/gs_cpu.patch
 patch --silent --output "$out/gen/GradiusIpu.cpp" "$rt/src/lib/ps2_ipu.cpp" tools/ipu_idct.patch
 # OpenOrbis libc++ condition_variable::wait_until throws on FreeBSD ETIMEDOUT (60).

@@ -9,6 +9,7 @@ vector math and block-relative issue cycles.
 Unrecognized microcode images automatically fall back to vu_native.py / interpreter.
 """
 import argparse
+import hashlib
 import re
 import struct
 from pathlib import Path
@@ -454,7 +455,7 @@ def emit_upper_sse(p, indent: str):
             expr = f'_mm_andnot_ps(_mm_set1_ps(-0.0f), {load_fs()})'
         elif spec == 0x1E: expr = f'_mm_mul_ps({load_fs()}, {load_i()})'
         elif spec == 0x1F:  # CLIP inline
-            return [f'{indent}m_cycle = issueCycle; execClipInline(vf[{fs}], vf[{ft}][3]); slowMode = true;'], [], False
+            return [f'{indent}m_cycle = issueCycle; execClipInline(vf[{fs}], vf[{ft}][3]); nextEvent = std::min(nextEvent, issueCycle + 4u);'], [], False
         elif spec == 0x20: expr = f'_mm_add_ps({load_fs()}, {load_q()})'
         elif spec == 0x21: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
         elif spec == 0x22: expr = f'_mm_add_ps({load_fs()}, {load_i()})'
@@ -485,10 +486,10 @@ def emit_upper_sse(p, indent: str):
                 commit.append(f'{indent}_mm_storeu_ps(vf[{write_reg}], uNew);')
             else:
                 commit.append(f'{indent}m_cycle = issueCycle; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {write_reg}u, {p["u_write"][1]}u);')
-                commit.append(f'{indent}_mm_storeu_ps(uDst, uNew); slowMode = true;')
+                commit.append(f'{indent}_mm_storeu_ps(uDst, uNew); nextEvent = std::min(nextEvent, issueCycle + 4u);')
         else:
             comp.append(f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = issueCycle;')
-            comp.append(f'{indent}execUpper(0x{hi:08x}u); slowMode = true;')
+            comp.append(f'{indent}execUpper(0x{hi:08x}u); nextEvent = std::min(nextEvent, issueCycle + 1u);')
         return comp, commit, False
 
     comp = [f'{indent}const __m128 uRes = {expr};']
@@ -508,7 +509,7 @@ def emit_upper_sse(p, indent: str):
             commit.append(f'{indent}{emit_sse_store(f"vf[{write_reg}]", "uRes", dest)}')
         else:
             commit.append(f'{indent}m_cycle = issueCycle; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {write_reg}u, {dest}u);')
-            commit.append(f'{indent}_mm_storeu_ps(uDst, uRes); slowMode = true;')
+            commit.append(f'{indent}_mm_storeu_ps(uDst, uRes); nextEvent = std::min(nextEvent, issueCycle + 4u);')
     return comp, commit, False
 
 
@@ -545,7 +546,7 @@ def emit_lower_inline(p, indent: str):
         return [
             f'{indent}m_cycle = issueCycle; float *lDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {l_reg}u, {dest}u);',
             f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));',
-            f'{indent}{emit_sse_store("lDst", val_expr, dest)} slowMode = true;',
+            f'{indent}{emit_sse_store("lDst", val_expr, dest)} nextEvent = std::min(nextEvent, issueCycle + 4u);',
         ]
 
     if hi7 == 0x00:  # LQ
@@ -582,7 +583,7 @@ def emit_lower_inline(p, indent: str):
     if hi7 == 0x10:  # FCEQ
         return [f'{indent}vi[1] = ((m_state.clip & 0xFFFFFFu) == 0x{imm24:x}u) ? 1 : 0;']
     if hi7 == 0x11:  # FCSET
-        return [f'{indent}m_cycle = issueCycle; queueFcset(0x{imm24:x}u); slowMode = true;']
+        return [f'{indent}m_cycle = issueCycle; queueFcset(0x{imm24:x}u); nextEvent = std::min(nextEvent, issueCycle + 4u);']
     if hi7 == 0x12:  # FCAND
         return [f'{indent}vi[1] = ((m_state.clip & 0x{imm24:x}u) != 0u) ? 1 : 0;']
     if hi7 == 0x13:  # FCOR
@@ -683,7 +684,7 @@ def emit_lower_inline(p, indent: str):
             if spec == 0x69:  # XITOP
                 return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.itop & 0x3FFu);'] if vit else []
             if spec == 0x6C:  # XGKICK
-                return [f'{indent}m_cycle = issueCycle; startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}]))); slowMode = true;']
+                return [f'{indent}m_cycle = issueCycle; startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}]))); nextEvent = std::min(nextEvent, issueCycle + 1u);']
 
     # Fallback to execLower for DIV/SQRT/RSQRT/EFU/R*/etc.
     lines = [f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = issueCycle;']
@@ -692,9 +693,9 @@ def emit_lower_inline(p, indent: str):
         lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u);')
         lines.append(f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {l_reg}u, {l_lanes}u);')
         lines.append(f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));')
-        lines.append(f'{indent}_mm_storeu_ps(vf[{l_reg}], lSaved); slowMode = true;')
+        lines.append(f'{indent}_mm_storeu_ps(vf[{l_reg}], lSaved); nextEvent = std::min(nextEvent, issueCycle + 1u);')
     else:
-        lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u); slowMode = true;')
+        lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u); nextEvent = std::min(nextEvent, issueCycle + 1u);')
     return lines
 
 
@@ -730,7 +731,7 @@ def emit_pair_body(p, indent: str, emit_branch_eval: bool = False, offset: int =
         lines += l_lines
         lines += u_commit
 
-    lines.append(f'{indent}if (__builtin_expect(slowMode, 0)) {{ m_cycle = issueCycle + 1u; slowMode = advanceSlow(); }}')
+    lines.append(f'{indent}if (__builtin_expect(issueCycle + 1u >= nextEvent, 0)) {{ m_cycle = issueCycle + 1u; nextEvent = advanceSlow(this, masks); }}')
     # A stall advances the block base by its actual duration. With no stall
     # the subtraction cancels the constant offset and emits no clock update.
     if finish_block:
@@ -869,17 +870,26 @@ def emit_program_lambda(programs):
     out.append('        uint64_t cyc = m_cycle;')
     out.append('        const uint64_t cycLimit = cyc + maxCycles;')
     out.append('        uint32_t targetSlot = m_state.pc >> 3;')
-    out.append('        auto checkSlow = [&]() __attribute__((always_inline)) -> bool {')
-    out.append('            uint32_t dw; std::memcpy(&dw, masks.due.data(), 4u);')
-    out.append('            return (dw | masks.efu | static_cast<uint32_t>(m_fdiv.valid) | static_cast<uint32_t>(m_xgkick.active)) != 0u;')
+    # On SSE4.1 hosts the four due-slot bytes occupy a little-endian word.
+    # Rotate the next cycle's slot to the low byte, then find the first
+    # occupied slot. VI, EFU and GIF transfers still advance cycle by cycle.
+    out.append('        auto nextDeadline = [](const VU1Interpreter *vu, const Vu1PipelineMasks &masks, uint64_t now) __attribute__((always_inline)) {')
+    out.append('            if (vu->m_xgkick.active || masks.efu || masks.vi) return now + 1u;')
+    out.append('            uint64_t deadline = vu->m_fdiv.valid ? vu->m_fdiv.readyCycle : UINT64_MAX;')
+    out.append('            uint32_t due; std::memcpy(&due, masks.due.data(), 4u);')
+    out.append('            if (due) {')
+    out.append('                unsigned shift = 8u * ((now + 1u) & 3u);')
+    out.append('                uint32_t ordered = (due >> shift) | (due << ((32u - shift) & 31u));')
+    out.append('                deadline = std::min(deadline, now + 1u + __builtin_ctz(ordered) / 8u);')
+    out.append('            }')
+    out.append('            return deadline;')
     out.append('        };')
-    out.append('        bool slowMode = checkSlow();')
-    out.append('        auto advanceSlow = [&]() __attribute__((noinline)) -> bool {')
-    out.append('            uint32_t dw; std::memcpy(&dw, masks.due.data(), 4u);')
-    out.append('            if (__builtin_expect((dw | masks.efu | static_cast<uint32_t>(m_fdiv.valid)) != 0u, 0))')
-    out.append('                commitReadyPipelines();')
-    out.append('            if (m_xgkick.active) progressXgkick();')
-    out.append('            return checkSlow();')
+    out.append('        uint64_t nextEvent = nextDeadline(this, masks, cyc);')
+    out.append('        auto advanceSlow = [nextDeadline](VU1Interpreter *vu, const Vu1PipelineMasks &masks) __attribute__((noinline)) {')
+    out.append('            if (masks.due[vu->m_cycle & 3u] | masks.vi | masks.efu | static_cast<unsigned>(vu->m_fdiv.valid))')
+    out.append('                vu->commitReadyPipelines();')
+    out.append('            if (vu->m_xgkick.active) vu->progressXgkick();')
+    out.append('            return nextDeadline(vu, masks, vu->m_cycle);')
     out.append('        };')
     out.append('        auto stallUntil = [&](uint64_t &clock, uint64_t readyCycle) __attribute__((noinline)) {')
     out.append('            m_cycle = clock;')
@@ -889,7 +899,7 @@ def emit_program_lambda(programs):
     out.append('                if (m_xgkick.active) progressXgkick();')
     out.append('            }')
     out.append('            clock = m_cycle;')
-    out.append('            slowMode = checkSlow();')
+    out.append('            nextEvent = nextDeadline(this, masks, clock);')
     out.append('        };')
     out.append('        auto stallVf = [&](uint64_t &clock, unsigned hz) __attribute__((noinline)) {')
     out.append('            const unsigned rel = ((hz | (hz << 16)) >> (4u * (clock & 3u))) & 0xffffu;')
@@ -904,7 +914,7 @@ def emit_program_lambda(programs):
     out.append('                if (m_xgkick.active) progressXgkick();')
     out.append('            }')
     out.append('            clock = m_cycle;')
-    out.append('            slowMode = checkSlow();')
+    out.append('            nextEvent = nextDeadline(this, masks, clock);')
     out.append('        };')
     out.append('        auto execClipInline = [&](const float *v, float w) __attribute__((always_inline)) {')
     out.append('            uint32_t wb; std::memcpy(&wb, &w, 4u);')
@@ -926,7 +936,7 @@ def emit_program_lambda(programs):
     out.append('                progressXgkick();')
     out.append('            }')
     out.append('            clock = m_cycle;')
-    out.append('            slowMode = checkSlow();')
+    out.append('            nextEvent = nextDeadline(this, masks, clock);')
     out.append('        };')
     out.append('        auto updateFlagsSse = [&](uint64_t clock, __m128 v, uint8_t dest, bool directFlag) {')
     out.append('            alignas(16) float tmp[4];')
@@ -951,7 +961,7 @@ def emit_program_lambda(programs):
     out.append('            } else {')
     out.append('                auto &entry = m_flagPipeline[masks.flagSlot(clock)];')
     out.append('                entry.mac = mac; entry.status = status; entry.extraSticky = 0u;')
-    out.append('                entry.writesMac = true; entry.writesStatus = true; slowMode = true;')
+    out.append('                entry.writesMac = true; entry.writesStatus = true; nextEvent = std::min(nextEvent, clock + 4u);')
     out.append('            }')
     out.append('        };')
     out.append('        goto dispatch_target;')
@@ -1034,36 +1044,53 @@ def emit_overlay_cfg(programs):
     return out
 
 
-def generate_snippet(captures):
-    programs = {}
+def gradius_program_images(kernel_image):
+    # VIF MPG uploads from the SLUS-20712 load segment. Each pair is a source
+    # offset and a byte count; the game appends each piece at the end of VU RAM
+    # already populated. Two observed upload orders share the first ten pieces.
+    image = Path(kernel_image).read_bytes()
+    if hashlib.sha256(image).hexdigest() != 'c241cef150ba6f4cbe9a32bd4d3f4f67d23121968dc8c96b2b92b96dd067630b':
+        return
+    common = [
+        (0x2d1290, 0x260), (0x2d1ca0, 0x210), (0x2ddfa0, 0x060),
+        (0x2de290, 0xa70), (0x2dc5d0, 0x150), (0x2ded00, 0x1b0),
+        (0x2dca10, 0x0e0), (0x2d3bb0, 0x260), (0x2dccb0, 0x240),
+        (0x2d2880, 0x210),
+    ]
+    combat = [
+        (0x2dde70, 0x070), (0x2dc430, 0x1a0), (0x2d1eb0, 0x230),
+        (0x2df8c0, 0x150), (0x2dfff0, 0x0e0), (0x2ddee0, 0x060),
+        (0x2d6c10, 0x200), (0x2d1a60, 0x240),
+    ]
+    for tail, checkpoints in [
+        (combat, {1, 7, 9, 10, 12, 15, 16, 18}),
+        ([combat[i] for i in (2, 0, 3, 1, 4, 6, 7, 5)], {18}),
+    ]:
+        code = bytearray()
+        for count, (offset, size) in enumerate(common + tail, 1):
+            code.extend(image[offset:offset + size])
+            if count in checkpoints:
+                yield bytes(code).ljust(16384, b'\0')
+
+
+def generate_snippet(captures, kernel_image=None):
+    programs = set(gradius_program_images(kernel_image)) if kernel_image else set()
     for cap_path in captures:
         raw = Path(cap_path).read_bytes()
         if len(raw) == 16384:
-            code_list = [raw]
+            programs.add(raw)
         else:
-            n_samples = len(raw) // SAMPLE_SIZE
-            code_list = [raw[i * SAMPLE_SIZE + CODE_OFF : i * SAMPLE_SIZE + CODE_OFF + 16384] for i in range(n_samples)]
-        for code in code_list:
-            # Hash only up to the last non-zero instruction pair so leftover
-            # bytes from earlier scenes in upper VU1 code memory still match!
-            last_nz = 0
-            for s in range(2048):
-                if code[s * 8 : s * 8 + 8] != b'\x00' * 8:
-                    last_nz = s
-            active_bytes = (last_nz + 1) * 8
-            h = fnv1a64(code[:active_bytes])
-            if (active_bytes, h) not in programs:
-                programs[(active_bytes, h)] = code
-
+            for start in range(0, len(raw) - SAMPLE_SIZE + 1, SAMPLE_SIZE):
+                programs.add(raw[start + CODE_OFF:start + CODE_OFF + 16384])
     if not programs:
         return ''
 
-    ordered = sorted(programs.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    # A shorter upload can have exactly the same prefix as a live program
+    # whose indirect branches execute its tail. Match the full resident image.
+    ordered = sorted(programs, key=lambda code: (len(code.rstrip(b'\0')), fnv1a64(code)))
     parts = ['    // Static whole-microprogram SSE4.1 recompiled VU1 fast path']
-    parts.append(emit_program_lambda([analyze_program(code) for _, code in ordered]))
-
-    max_bytes = max(ab for (ab, _), _ in ordered)
-    parts.append(f'    if (m_unit == Unit::VU1 && vuCode && codeSize >= {max_bytes}u && !(m_state.pc & 7u)) {{')
+    parts.append(emit_program_lambda([analyze_program(code) for code in ordered]))
+    parts.append('    if (m_unit == Unit::VU1 && canUseCache && codeSize == 16384u && !(m_state.pc & 7u)) {')
     parts.append('        static thread_local const VU1Interpreter *s_rcOwner = nullptr;')
     parts.append('        static thread_local uint64_t s_rcRev = 0u;')
     parts.append('        static thread_local int s_rcMatch = 0;')
@@ -1071,12 +1098,11 @@ def generate_snippet(captures):
     parts.append('        if (s_rcOwner != this || s_rcRev != rcRev) {')
     parts.append('            uint64_t h = 14695981039346656037ull;')
     parts.append('            int match = 0;')
-    prev_b = 0
-    for idx, ((active_bytes, h), _) in enumerate(ordered, 1):
-        if active_bytes > prev_b:
-            parts.append(f'            for (size_t i = {prev_b}u; i < {active_bytes}u; ++i) h = (h ^ vuCode[i]) * 1099511628211ull;')
-            prev_b = active_bytes
-        parts.append(f'            if (h == 0x{h:016x}ull) match = {idx};')
+    parts.append('            for (unsigned i = 0; i < codeSize; ++i) h = (h ^ vuCode[i]) * 1099511628211ull;')
+    parts.append('            switch (h) {')
+    for idx, code in enumerate(ordered, 1):
+        parts.append(f'            case 0x{fnv1a64(code):016x}ull: match = {idx}; break;')
+    parts.append('            }')
     parts.append('            s_rcOwner = this; s_rcRev = rcRev; s_rcMatch = match;')
     parts.append('            if (match == 0) {')
     parts.append('                if (FILE *flag = std::fopen("/data/dump_vu1_miss", "rb")) {')
