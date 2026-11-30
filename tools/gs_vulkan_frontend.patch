@@ -1,0 +1,25 @@
+--- a/gs_frontend.cpp
++++ b/gs_frontend.cpp
+@@ -1 +1,2 @@
++#include "native/parallel_gs.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -646,2 +647,4 @@
+
++    if (auto* gpu = dynamic_cast<GradiusGifBackend*>(m_backend.get())) gpu->packet(data, sizeBytes);
++
+     if (tryProcessNativeImageUploadPacket(data, sizeBytes))
+@@ -748,2 +751,4 @@
+
++    if (auto* gpu = dynamic_cast<GradiusGifBackend*>(m_backend.get())) gpu->packet(data, sizeBytes);
++
+     const bool processed = visitPackedGifPacket(data, sizeBytes, [&](const PackedGifPacketTag &tag)
+@@ -787,2 +792,5 @@
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (data && sizeBytes)
++        if (auto* gpu = dynamic_cast<GradiusGifBackend*>(m_backend.get()))
++            gpu->image(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+     uploadImageNativeUnlocked(bitbltbuf, trxpos, trxreg, trxdir, data, sizeBytes);
+@@ -1065,2 +1073,3 @@
+     std::lock_guard<std::recursive_mutex> lock(m_stateMutex);
++    if (auto* gpu = dynamic_cast<GradiusGifBackend*>(m_backend.get())) gpu->reg(regAddr, value);
+     writeRegisterUnlocked(regAddr, value);

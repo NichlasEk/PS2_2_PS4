@@ -1,6 +1,6 @@
 --- a/ps2_vu1_core.cpp
 +++ b/ps2_vu1_core.cpp
-@@ -20,6 +20,51 @@
+@@ -20,6 +20,61 @@
      {
          return static_cast<uint8_t>(1u << (3u - component));
      }
@@ -9,11 +9,21 @@
 +    {
 +        const VU1Interpreter *owner = nullptr;
 +        uint32_t flag = 0u;
++        // Flag writes have a fixed four-cycle latency. Slots with the same
++        // due cycle still commit in ascending slot order.
++        std::array<uint8_t, 4> flagDue{};
 +        uint32_t efu = 0u;
 +        uint32_t store = 0u;
 +        uint32_t vf = 0u;
 +        uint32_t vi = 0u;
 +        uint32_t acc = 0u;
++
++        void scheduleFlag(unsigned slot, uint64_t readyCycle)
++        {
++            const uint32_t bit = 1u << slot;
++            flag |= bit;
++            flagDue[readyCycle % flagDue.size()] |= bit;
++        }
 +    };
 +
 +    thread_local Vu1PipelineMasks g_vuMasks[4]{};
@@ -52,13 +62,14 @@
  }
  
  void VU1Interpreter::addVfRead(InstructionUsage &usage, uint8_t reg, uint8_t lanes)
-@@ -66,6 +111,15 @@
+@@ -66,6 +121,16 @@
  
  void VU1Interpreter::resetScheduler()
  {
 +    {
 +        auto &masks = vuMasks(this);
 +        masks.flag = 0u;
++        masks.flagDue = {};
 +        masks.efu = 0u;
 +        masks.store = 0u;
 +        masks.vf = 0u;
@@ -68,7 +79,17 @@
      m_flagPipeline = {};
      m_fdiv = {};
      m_efu = {};
-@@ -110,12 +164,14 @@
+@@ -73,7 +138,8 @@
+     m_vfWritePipeline = {};
+     m_viWritePipeline = {};
+     m_accWritePipeline = {};
+-    m_xgkick = {};
++    // startXgkick initializes every transfer field before reusing the packet.
++    m_xgkick.active = false;
+     m_vfReady = {};
+     m_viReady = {};
+     m_accReady = {};
+@@ -110,12 +176,14 @@
  {
      uint32_t bits = 0;
      std::memcpy(&bits, &value, sizeof(bits));
@@ -86,7 +107,7 @@
      {
          bits = (bits & 0x80000000u) | 0x7F7FFFFFu;
      }
-@@ -514,113 +570,133 @@
+@@ -514,113 +582,133 @@
          status |= flags;
      }
  
@@ -110,7 +131,7 @@
 -
 -    *entry = {};
 +    const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(freeMask));
-+    masks.flag |= (1u << idx);
++    masks.scheduleFlag(idx, m_cycle + kFmacLatency);
 +    FlagPipelineEntry *entry = &m_flagPipeline[idx];
      entry->valid = true;
      entry->issueCycle = m_cycle;
@@ -196,7 +217,7 @@
 +        return;
 +    }
 +    const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(freeMask));
-+    masks.flag |= (1u << idx);
++    masks.scheduleFlag(idx, m_cycle + kFmacLatency);
 +    FlagPipelineEntry &entry = m_flagPipeline[idx];
 +    entry = {};
 +    entry.valid = true;
@@ -231,7 +252,7 @@
 +        return;
 +    }
 +    const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(freeMask));
-+    masks.flag |= (1u << idx);
++    masks.scheduleFlag(idx, m_cycle + kFmacLatency);
 +    FlagPipelineEntry &entry = m_flagPipeline[idx];
 +    entry = {};
 +    entry.valid = true;
@@ -278,7 +299,7 @@
 +        return;
 +    }
 +    const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(freeMask));
-+    masks.flag |= (1u << idx);
++    masks.scheduleFlag(idx, m_cycle + kFmacLatency);
 +    FlagPipelineEntry &entry = m_flagPipeline[idx];
 +    entry = {};
 +    entry.valid = true;
@@ -289,7 +310,7 @@
  }
  
  void VU1Interpreter::queueQ(float value, uint32_t latency, uint32_t statusDi)
-@@ -637,36 +713,40 @@
+@@ -637,36 +725,40 @@
  {
      uint32_t ignoredFlags = 0u;
      value = normalizeResult(value, ignoredFlags);
@@ -356,7 +377,7 @@
  }
  
  void VU1Interpreter::queueVfWrite(uint8_t reg, uint8_t laneMask,
-@@ -674,81 +754,115 @@
+@@ -674,81 +766,117 @@
  {
      if (reg == 0u || laneMask == 0u)
          return;
@@ -519,7 +540,9 @@
 +        return;
 +
 +    const uint64_t cycle = m_cycle;
-+    for (uint32_t m = masks.flag; m != 0u; )
++    static_assert(kFmacLatency == 4 && kMaxFlagEntries <= 8);
++    auto &dueFlags = masks.flagDue[cycle % masks.flagDue.size()];
++    for (uint32_t m = dueFlags; m != 0u; )
 +    {
 +        const uint32_t idx = static_cast<uint32_t>(__builtin_ctz(m));
 +        m &= m - 1u;
@@ -530,7 +553,7 @@
          if (entry.writesMac)
              m_state.mac = entry.mac;
          if (entry.writesStatus)
-@@ -762,47 +876,66 @@
+@@ -762,47 +890,67 @@
          }
          if (entry.writesClip)
              m_state.clip = entry.clip;
@@ -539,6 +562,7 @@
 -
 -    if (m_fdiv.valid && m_fdiv.readyCycle <= m_cycle)
 +        entry.valid = false;
++        dueFlags &= ~(1u << idx);
 +        masks.flag &= ~(1u << idx);
 +    }
 +
@@ -627,7 +651,7 @@
              continue;
          for (uint32_t component = 0; component < 4u; ++component)
          {
-@@ -812,21 +945,29 @@
+@@ -812,21 +960,29 @@
                  m_state.vf[write.reg][component] = write.value[component];
              }
          }
@@ -669,7 +693,7 @@
              continue;
          for (uint32_t component = 0; component < 4u; ++component)
          {
-@@ -836,7 +977,8 @@
+@@ -836,7 +992,8 @@
                  m_state.acc[component] = write.value[component];
              }
          }
@@ -679,7 +703,49 @@
      }
  }
  
-@@ -957,27 +1099,9 @@
+@@ -857,10 +1014,23 @@
+         }
+
+         const uint32_t qwordOffset = m_xgkick.copiedBytes;
+-        for (uint32_t i = 0; i < 16u; ++i)
+-        {
+-            const uint32_t source = (m_xgkick.sourceAddress + m_xgkick.copiedBytes + i) % m_activeVuDataSize;
+-            m_xgkick.packet[m_xgkick.copiedBytes + i] = m_activeVuData[source];
++        uint32_t source = m_xgkick.sourceAddress + qwordOffset;
++        if (source >= m_activeVuDataSize)
++            source %= m_activeVuDataSize;
++        const uint32_t tail = m_activeVuDataSize - source;
++        uint8_t *dest = m_xgkick.packet.data() + qwordOffset;
++        if (tail >= 16u)
++            std::memcpy(dest, m_activeVuData + source, 16u);
++        else
++        {
++            std::memcpy(dest, m_activeVuData + source, tail);
++            uint32_t copied = tail;
++            while (copied < 16u)
++            {
++                const uint32_t chunk = std::min(16u - copied, m_activeVuDataSize);
++                std::memcpy(dest + copied, m_activeVuData, chunk);
++                copied += chunk;
++            }
+         }
+         m_xgkick.copiedBytes += 16u;
+
+@@ -932,7 +1102,12 @@
+         return;
+
+     const uint32_t sourceAddress = (qwordAddress * 16u) % m_activeVuDataSize;
+-    m_xgkick = {};
++    // Each qword is filled in its transfer cycle before the GS can read it.
++    // Starting a short packet only needs to reset its bookkeeping.
++    m_xgkick.totalBytes = 0u;
++    m_xgkick.copiedBytes = 0u;
++    m_xgkick.currentTagEnd = 0u;
++    m_xgkick.currentTagEop = false;
+     m_xgkick.active = true;
+     m_xgkick.sourceAddress = sourceAddress;
+     m_xgkick.cycleCredit = 1u; // XGKICK's issue cycle counts toward PATH1.
+@@ -957,27 +1132,9 @@
  
  bool VU1Interpreter::pipelinesPending() const
  {
@@ -710,10 +776,60 @@
  }
  
  void VU1Interpreter::flushPipelines()
-@@ -1005,15 +1129,20 @@
-                     ready = std::max(ready, m_vfReady[access.reg][component]);
-             }
-         }
+@@ -986,36 +1143,49 @@
+         advanceOneCycle();
+ }
+
+-uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
+-{
++__attribute__((always_inline)) inline uint64_t VU1Interpreter::calculatePairReadyCycle(const DecodedInstructionPair &decoded) const
++{
++    // Only register identities are static. Read the live scoreboard on every
++    // issue to determine when the pair can execute.
++    struct ReadSet
++    {
++        uint32_t upper, lower;
++        Unit unit;
++        bool valid;
++        uint8_t vfCount;
++        std::array<uint8_t, 16> vfLanes; // two inputs per half, four components each
++    };
++    static thread_local std::array<ReadSet, kMaxDecodedPairs> sets{};
++    auto &reads = sets[(m_state.pc / 8u) % sets.size()];
++    if (!reads.valid || reads.upper != decoded.upper || reads.lower != decoded.lower || reads.unit != m_unit)
++    {
++        reads.upper = decoded.upper;
++        reads.lower = decoded.lower;
++        reads.unit = m_unit;
++        reads.valid = true;
++        reads.vfCount = 0u;
++        for (const auto *usage : {&decoded.upperUsage, &decoded.lowerUsage})
++            for (uint32_t i = 0; i < usage->vfReadCount; ++i)
++            {
++                const auto &input = usage->vfRead[i];
++                for (unsigned lane = 0; lane < 4; ++lane)
++                    if (input.reg && (input.lanes & laneForComponent(lane)))
++                        reads.vfLanes[reads.vfCount++] = input.reg * 4u + lane;
++            }
++    }
++
+     uint64_t ready = m_cycle;
+-    const InstructionUsage *usages[2] = {
+-        &decoded.upperUsage,
+-        &decoded.lowerUsage};
+-    for (const InstructionUsage *usage : usages)
+-    {
+-        if (!usage)
+-            continue;
+-        for (uint32_t index = 0; index < usage->vfReadCount; ++index)
+-        {
+-            const VfAccess &access = usage->vfRead[index];
+-            for (uint32_t component = 0; component < 4u; ++component)
+-            {
+-                if ((access.lanes & laneForComponent(component)) != 0u)
+-                    ready = std::max(ready, m_vfReady[access.reg][component]);
+-            }
+-        }
 -        for (uint32_t reg = 1; reg < m_viReady.size(); ++reg)
 -        {
 -            if ((usage->viRead & (1u << reg)) != 0u)
@@ -723,24 +839,23 @@
 -        {
 -            if ((usage->accRead & laneForComponent(component)) != 0u)
 -                ready = std::max(ready, m_accReady[component]);
-+        for (uint32_t vm = static_cast<uint32_t>(usage->viRead) >> 1u; vm != 0u; )
-+        {
-+            const uint32_t reg = 1u + static_cast<uint32_t>(__builtin_ctz(vm));
-+            vm &= vm - 1u;
-+            if (m_viReady[reg] > ready)
-+                ready = m_viReady[reg];
-+        }
-+        if (usage->accRead != 0u)
-+        {
-+            for (uint32_t component = 0; component < 4u; ++component)
-+            {
-+                if ((usage->accRead & laneForComponent(component)) != 0u && m_accReady[component] > ready)
-+                    ready = m_accReady[component];
-+            }
-         }
-     }
+-        }
+-    }
++    for (unsigned i = 0; i < reads.vfCount; ++i)
++    {
++        const auto lane = reads.vfLanes[i];
++        ready = std::max(ready, m_vfReady[lane / 4u][lane % 4u]);
++    }
++    for (uint32_t vi = (decoded.upperUsage.viRead | decoded.lowerUsage.viRead) & ~1u; vi; vi &= vi - 1u)
++        ready = std::max(ready, m_viReady[__builtin_ctz(vi)]);
++    const uint8_t acc = decoded.upperUsage.accRead | decoded.lowerUsage.accRead;
++    for (unsigned lane = 0; lane < 4; ++lane)
++        if (acc & laneForComponent(lane))
++            ready = std::max(ready, m_accReady[lane]);
  
-@@ -1025,9 +1154,12 @@
+     if (decoded.lowerUsage.pipeline == PipelineFdiv && m_fdiv.valid)
+         ready = std::max(ready, m_fdiv.readyCycle);
+@@ -1025,9 +1195,12 @@
          ready = std::max(ready, m_fdiv.readyCycle);
      if (decoded.lowerUsage.waitP)
      {
@@ -756,7 +871,7 @@
      }
      if (decoded.lowerUsage.pipeline == PipelineXgkick && m_xgkick.active)
          ready = std::max(ready, m_cycle + 1u);
-@@ -1063,15 +1195,24 @@
+@@ -1063,15 +1236,24 @@
          }
      }
  
@@ -790,7 +905,7 @@
      }
  }
  
-@@ -1631,15 +1772,34 @@
+@@ -1631,45 +1813,57 @@
  
      const int previousRoundingMode = std::fegetround();
      const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
@@ -827,7 +942,30 @@
          if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
          {
              reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
-@@ -1662,14 +1822,10 @@
+             break;
+         }
+
+-        uint64_t readyCycle = calculatePairReadyCycle(decoded);
+-        while (readyCycle > m_cycle)
+-        {
+-            if (readyCycle >= budgetEnd)
+-            {
+-                advanceTo(budgetEnd);
+-                break;
+-            }
+-            advanceTo(readyCycle);
+-            readyCycle = calculatePairReadyCycle(decoded);
+-        }
++        const uint64_t readyCycle = calculatePairReadyCycle(decoded);
++        if (readyCycle > m_cycle)
++            advanceTo(std::min(readyCycle, budgetEnd));
++        // Scoreboard deadlines cannot move later while this pair is stalled.
++        // PATH1 is the exception: an active kick consumes qwords cycle by cycle.
++        if (decoded.lowerUsage.pipeline == PipelineXgkick)
++            while (m_xgkick.active && m_cycle < budgetEnd)
++                advanceOneCycle();
+         if (m_cycle >= budgetEnd)
+             break;
  
          uint8_t writtenVi = 0u;
          int32_t oldVi = 0;
@@ -846,7 +984,7 @@
          }
  
          const VfAccess upperWrite = decoded.upperUsage.vfWrite;
-@@ -1692,7 +1848,8 @@
+@@ -1692,7 +1886,8 @@
  
          if (decoded.iBit)
          {
@@ -856,7 +994,7 @@
              float immediate = 0.0f;
              std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
              m_state.i = normalizeOperand(immediate);
-@@ -1704,22 +1861,26 @@
+@@ -1704,22 +1899,26 @@
              std::memcpy(oldVf,
                          m_state.vf[decoded.upperVfShadowReg],
                          sizeof(oldVf));

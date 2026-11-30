@@ -3,6 +3,12 @@
 #include "ps2_runtime_macros.h"
 #include "runtime/ee_scheduler.h"
 #include "runtime/gs/gs_cpu_backend.h"
+#ifdef GRADIUS_HAS_VULKAN_GS
+#include "native/parallel_gs.h"
+#endif
+#ifdef __ORBIS__
+#include "ps4/gs_gnm_backend.h"
+#endif
 #include <raylib.h>
 #include <atomic>
 #include <chrono>
@@ -728,6 +734,7 @@ static void pump_window(PS2Runtime& runtime) {
     static uint64_t last_movie_gif = 0;
     static uint64_t last_dispfb = 0;
     static uint64_t last_gs_activity = 0;
+    static uint64_t last_present_vblank = 0;
     static auto last_fallback_latch = std::chrono::steady_clock::now();
     static auto fps_window_start = std::chrono::steady_clock::now();
     static unsigned fps_frames = 0;
@@ -746,7 +753,10 @@ static void pump_window(PS2Runtime& runtime) {
         const uint64_t gs_activity = runtime.memory().gsWriteCount() +
                                      runtime.memory().gifCopyCount() +
                                      runtime.gs().nativePackedGIFPacketCount();
-        if (dispfb != last_dispfb) {
+        const uint64_t vblank = gsr.vsyncTick.load(std::memory_order_acquire);
+        // A game can redraw the same display buffer on consecutive fields.
+        if (dispfb != last_dispfb || (gs_activity != last_gs_activity && vblank != last_present_vblank)) {
+            last_present_vblank = vblank;
             last_dispfb = dispfb;
             last_gs_activity = gs_activity;
             last_fallback_latch = now;
@@ -833,6 +843,7 @@ static void pump_window(PS2Runtime& runtime) {
     }
     EndDrawing();
     if (WindowShouldClose()) runtime.eeScheduler().requestStop();
+#endif
 }
 static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     const auto pc = ctx->pc;
@@ -982,15 +993,30 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         InitAudioDevice();
         runtime.audioBackend().setAudioReady(IsAudioDeviceReady());
         SetTargetFPS(60);
+        bool using_gpu = false;
         {
-            const char *async_env = std::getenv("PS2X_GS_ASYNC");
+            std::unique_ptr<GSRasterBackend> gpu;
 #ifdef __ORBIS__
             const char *renderer = std::getenv("GRADIUS_GS");
             if (!renderer || std::strcmp(renderer, "gnm") == 0) {
-                runtime.gs().setRasterBackend(createPs4GnmBackend());
-            } else
+                gpu = createPs4GnmBackend();
+            }
+#elif defined(GRADIUS_HAS_VULKAN_GS)
+            const char *renderer = std::getenv("GRADIUS_GS");
+            if (!renderer || std::strcmp(renderer, "vulkan") == 0) {
+                try {
+                    gpu = createGradiusVulkanBackend(runtime.memory().gs());
+                } catch (const std::exception& error) {
+                    if (renderer) throw;
+                    std::fprintf(stderr, "Vulkan GS unavailable (%s), using CPU rasterizer\n", error.what());
+                }
+            }
 #endif
-            if (!async_env || async_env[0] != '0') {
+            const char *async_env = std::getenv("PS2X_GS_ASYNC");
+            if (gpu) {
+                runtime.gs().setRasterBackend(std::move(gpu));
+                using_gpu = true;
+            } else if (!async_env || async_env[0] != '0') {
                 auto backend = std::make_unique<GSCpuBackend>();
                 backend->SetAsync(true);
                 backend->SetDisplayRegisters(&runtime.memory().gs());
@@ -1007,6 +1033,8 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         }
         scheduler.requestStop();
         game_thread.join();
+        // Drain GPU work and destroy its device while the graphics loaders are alive.
+        if (using_gpu) runtime.gs().setRasterBackend(nullptr);
         if (window_tex.id) UnloadTexture(window_tex);
         CloseAudioDevice();
         CloseWindow();

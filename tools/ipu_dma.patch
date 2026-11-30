@@ -1,0 +1,24 @@
+--- a/ps2_memory.cpp
++++ b/ps2_memory.cpp
+@@ -1973,6 +1973,21 @@
+     uint32_t drainedTo = 0u;
+     while ((qwc & 0xFFFFu) != 0u && m_ipu.outputBytes() >= 16u)
+     {
++        // Ordinary EE RAM is contiguous up to its end. Drain only complete,
++        // released quadwords and preserve the guest's requested DMA count.
++        if (madr <= PS2_RAM_SIZE - 16u)
++        {
++            const uint32_t available = (PS2_RAM_SIZE - madr) / 16u;
++            const uint32_t count = static_cast<uint32_t>(std::min<size_t>(
++                std::min(available, qwc & 0xFFFFu), m_ipu.outputBytes() / 16u));
++            const uint32_t bytes = count * 16u;
++            m_ipu.takeOutput(m_rdram + madr, bytes);
++            markModified(madr, bytes);
++            madr += bytes;
++            qwc -= count;
++            drainedTo = madr;
++            continue;
++        }
+         alignas(16) uint8_t quadword[16];
+         m_ipu.takeOutput(quadword, sizeof(quadword));
+         const uint32_t eeAddress = ps2DmacAddressToEe(madr);

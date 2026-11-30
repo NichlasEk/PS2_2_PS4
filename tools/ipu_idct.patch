@@ -1,0 +1,117 @@
+--- a/ps2_ipu.cpp
++++ b/ps2_ipu.cpp
+@@ -175,6 +175,7 @@
+         std::array<ShortEntry, 1024> motion{};
+         std::array<ShortEntry, 64> mbType[4]{};
+         double cosine[8][8]{};
++        double horizontal[8][8]{};
+
+         Tables()
+         {
+@@ -227,6 +228,7 @@
+                 {
+                     const double scale = u == 0 ? std::sqrt(0.5) : 1.0;
+                     cosine[x][u] = scale * std::cos((2.0 * x + 1.0) * u * 3.14159265358979323846 / 16.0);
++                    horizontal[u][x] = cosine[x][u];
+                 }
+             }
+         }
+@@ -1023,71 +1025,49 @@
+     }
+ }
+
+-static int inverseDctRows(const int16_t *coefficients, double (&rows)[8][8], int (&live)[8])
++// Accumulate independent output pixels together. Both passes keep the
++// original coefficient order and round only at the final pixel store.
++template <class Pixel>
++static void transformBlock(const int16_t *coefficients, Pixel *destination, int stride,
++                           int minimum, int maximum)
+ {
+-    // Most coded rows are all zero and contribute exactly nothing, so only the others are transformed and summed.
+-    const auto &c = tables().cosine;
++    const auto &t = tables();
++    double rows[8][8];
++    int live[8];
+     int count = 0;
+     for (int y = 0; y < 8; ++y)
+     {
+-        const int16_t *row = coefficients + y * 8;
++        const int16_t *row = coefficients + 8 * y;
+         if ((row[0] | row[1] | row[2] | row[3] | row[4] | row[5] | row[6] | row[7]) == 0)
+             continue;
+-        live[count++] = y;
++        live[count] = y;
++        auto &result = rows[count++];
++        std::fill_n(result, 8, 0.0);
++        for (int u = 0; u < 8; ++u)
++            if (row[u])
++                for (int x = 0; x < 8; ++x)
++                    result[x] += t.horizontal[u][x] * row[u];
++    }
++    for (int y = 0; y < 8; ++y)
++    {
++        double values[8]{};
++        for (int i = 0; i < count; ++i)
++            for (int x = 0; x < 8; ++x)
++                values[x] += t.cosine[y][live[i]] * rows[i][x];
+         for (int x = 0; x < 8; ++x)
+-        {
+-            double value = 0.0;
+-            for (int u = 0; u < 8; ++u)
+-                value += c[x][u] * row[u];
+-            rows[y][x] = value;
+-        }
++            destination[y * stride + x] = static_cast<Pixel>(std::clamp(
++                static_cast<int>(std::floor(values[x] / 4.0 + 0.5)), minimum, maximum));
+     }
+-    return count;
+ }
+
+ void Ps2Ipu::inverseDctSigned(const int16_t *coefficients, int16_t *destination, int stride, bool intra) const
+ {
+-    // Intra blocks are pixels (0..255); residuals saturate to the 9-bit range motion compensation adds.
+-    uint8_t pixels[64];
+-    if (intra)
+-    {
+-        inverseDct(coefficients, pixels, 8);
+-        for (int y = 0; y < 8; ++y)
+-            for (int x = 0; x < 8; ++x)
+-                destination[y * stride + x] = pixels[y * 8 + x];
+-        return;
+-    }
+-    double rows[8][8];
+-    int live[8];
+-    const int liveRows = inverseDctRows(coefficients, rows, live);
+-    const auto &c = tables().cosine;
+-    for (int x = 0; x < 8; ++x)
+-        for (int y = 0; y < 8; ++y)
+-        {
+-            double value = 0.0;
+-            for (int i = 0; i < liveRows; ++i)
+-                value += c[y][live[i]] * rows[live[i]][x];
+-            destination[y * stride + x] = static_cast<int16_t>(std::clamp(static_cast<int>(std::floor(value / 4.0 + 0.5)), -256, 255));
+-        }
++    transformBlock(coefficients, destination, stride, intra ? 0 : -256, 255);
+ }
+
+-
+ void Ps2Ipu::inverseDct(const int16_t *coefficients, uint8_t *destination, int stride) const
+ {
+-    double rows[8][8];
+-    int live[8];
+-    const int liveRows = inverseDctRows(coefficients, rows, live);
+-    const auto &c = tables().cosine;
+-    for (int x = 0; x < 8; ++x)
+-    {
+-        for (int y = 0; y < 8; ++y)
+-        {
+-            double value = 0.0;
+-            for (int i = 0; i < liveRows; ++i)
+-                value += c[y][live[i]] * rows[live[i]][x];
+-            destination[y * stride + x] = clampByte(static_cast<int>(std::floor(value / 4.0 + 0.5)));
+-        }
+-    }
++    transformBlock(coefficients, destination, stride, 0, 255);
+ }
+
+ void Ps2Ipu::emitMacroblock(const uint8_t *luma, const uint8_t *cb, const uint8_t *cr, bool rgb16, bool dither)

@@ -52,6 +52,16 @@ static unsigned timer_reads, timer_mode, active_block, device_touched;
 
 uint64_t read_guest(uint32_t addr, unsigned width) {
     uint64_t value = 0;
+    // Ordinary EE loads dominate. Fixed sizes let the compiler emit one load
+    // and avoid the generic address decoder and variable-length memcpy.
+    if (addr < RAM_SIZE && !(addr & (width - 1u))) {
+        switch (width) {
+        case 1: return ram[addr];
+        case 2: { uint16_t v; memcpy(&v, ram + addr, 2); return v; }
+        case 4: { uint32_t v; memcpy(&v, ram + addr, 4); return v; }
+        case 8: memcpy(&value, ram + addr, 8); return value;
+        }
+    }
     if ((addr & 0xe0000000u) == 0xa0000000u) addr &= 0x1fffffffu;
     if (addr == 0x10001810 && width == 4) {
         ++timer_reads;
@@ -75,6 +85,14 @@ uint64_t read_guest(uint32_t addr, unsigned width) {
 }
 
 void write_guest(uint32_t addr, unsigned width, uint64_t value) {
+    if (addr < RAM_SIZE && !(addr & (width - 1u))) {
+        switch (width) {
+        case 1: ram[addr] = (uint8_t)value; return;
+        case 2: memcpy(ram + addr, &value, 2); return;
+        case 4: memcpy(ram + addr, &value, 4); return;
+        case 8: memcpy(ram + addr, &value, 8); return;
+        }
+    }
     if ((addr & 0xe0000000u) == 0xa0000000u) addr &= 0x1fffffffu;
     if ((addr >= 0x10000000u && addr < 0x14000000u) ||
         (addr >= 0x70000000u && addr < 0x70004000u)) {
@@ -85,7 +103,9 @@ void write_guest(uint32_t addr, unsigned width, uint64_t value) {
     if (addr >= 0x20000000u && addr < 0x40000000u) addr &= RAM_SIZE - 1;
     if (addr >= 0x80000000u && addr < 0x82000000u) addr -= 0x80000000u;
     if (addr > RAM_SIZE - width || addr % width) {
-        fprintf(stderr, "Guest %s at %08x width=%u block=%08x\n", __func__, addr, width, active_block);
+        fprintf(stderr, "Guest %s at %08x width=%u block=%08x sp=%08x ra=%08x\n",
+                __func__, addr, width, active_block, (unsigned)r[29].low, (unsigned)r[31].low);
+        fflush(stderr);
         abort();
     }
     memcpy(ram + addr, &value, width);
@@ -246,6 +266,33 @@ static unsigned translated_block(unsigned pc, unsigned *syscall_pc, unsigned *un
     }
 }
 
+// The three byte-copy loops in the pinned EE image execute one block per byte.
+// Stop at the caller's ordinary scheduling boundary and expose the same registers.
+static unsigned copy_ram_iterations(unsigned pc, unsigned budget, unsigned *next) {
+    if (r[4].low != UINT64_MAX || r[6].low >= RAM_SIZE) return 0;
+    unsigned remaining = (unsigned)r[6].low + 1u;
+    unsigned n = remaining < budget ? remaining : budget;
+    unsigned src = (unsigned)r[5].low, dst = (unsigned)r[3].low;
+    int reverse = pc == 0x1195d4;
+    if (reverse) {
+        if (src < n || dst < n) return 0;
+        src -= n;
+        dst -= n;
+    }
+    if (src > RAM_SIZE - n || dst > RAM_SIZE - n) return 0;
+    // Wrong-direction overlap propagates newly written bytes in the guest.
+    if ((!reverse && dst > src && dst - src < n) ||
+        (reverse && src > dst && src - dst < n)) return 0;
+    r[2].low = ram[src + (reverse ? 0 : n - 1)];
+    memmove(ram + dst, ram + src, n);
+    r[3].low = reverse ? dst : dst + n;
+    r[5].low = reverse ? src : src + n;
+    r[6].low = sx32((uint32_t)r[6].low - n);
+    if (n == remaining)
+        *next = reverse ? 0x1195f0 : (pc == 0x119680 ? 0x11969c : 0x119598);
+    return n;
+}
+
 unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, uint32_t *fcr31, uint64_t *hi0, uint64_t *lo0, uint64_t *hi1, uint64_t *lo1, uint32_t *sa_reg, void *vu_vf, void *vu_acc, float *vu_q, unsigned max_blocks, unsigned *executed, unsigned *syscall_pc, unsigned *unknown_pc) {
     memcpy(r, regs, sizeof(r));
     memcpy(f, fpr, sizeof(f));
@@ -268,6 +315,13 @@ unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, u
         if (next == 0x3d00d4) r[2].low = 0;
         active_block = next;
         device_touched = 0;
+        if (next == 0x11957c || next == 0x1195d4 || next == 0x119680) {
+            unsigned copied = copy_ram_iterations(next, max_blocks - count, &next);
+            if (copied) {
+                count += copied;
+                continue;
+            }
+        }
         next = translated_block(next, syscall_pc, unknown_pc);
         // The movie normally services SPU2 after drawing. While libmpeg is asking
         // for more input, a full PCM ring must also service the guest audio consumer.

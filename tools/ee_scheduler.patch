@@ -1,0 +1,75 @@
+--- a/EeScheduler.cpp
++++ b/EeScheduler.cpp
+@@ -159,8 +159,28 @@
+     assertExecutor();
+     m_running.store(true, std::memory_order_release);
+
++    extern bool gradius_audio_rt_active;
++    auto lastIopTime = std::chrono::steady_clock::time_point{};
+     while (!m_stopRequested.load(std::memory_order_acquire))
+     {
++        if (gradius_audio_rt_active)
++        {
++            const auto now = std::chrono::steady_clock::now();
++            if (lastIopTime == std::chrono::steady_clock::time_point{})
++                lastIopTime = now;
++            auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(now - lastIopTime).count();
++            if (elapsed >= 500)
++            {
++                lastIopTime = now;
++                elapsed = std::min<decltype(elapsed)>(elapsed, 100000);
++                while (elapsed > 0)
++                {
++                    const auto step = std::min<decltype(elapsed)>(elapsed, 5000);
++                    m_runtime.advanceIopEeCycles(static_cast<uint64_t>(step) * 294912ull / 1000ull);
++                    elapsed -= step;
++                }
++            }
++        }
+         processPendingEvents();
+         if (m_stopRequested.load(std::memory_order_acquire))
+         {
+@@ -419,6 +439,8 @@
+
+ void EeScheduler::flushIopCycles() noexcept
+ {
++    extern bool gradius_audio_rt_active;
++    if (gradius_audio_rt_active) { m_iopPendingEeCycles = 0; return; }
+     if (m_iopPendingEeCycles == 0u)
+     {
+         return;
+@@ -1512,7 +1534,11 @@
+
+ void EeScheduler::publishSnapshot()
+ {
+-    EeKernelSnapshot next{};
++    std::lock_guard lock(m_snapshotMutex);
++    auto &next = m_snapshot;
++    next.threads.clear();
++    next.semaphores.clear();
++    next.eventFlags.clear();
+     next.sequence = ++m_snapshotSequence;
+     next.eeCycle = m_eeCycle;
+     next.sliceEndCycle = m_sliceEndCycle;
+@@ -1569,10 +1595,6 @@
+     }
+     std::sort(next.eventFlags.begin(), next.eventFlags.end(), [](const auto &left, const auto &right)
+               { return left.id < right.id; });
+-    {
+-        std::lock_guard lock(m_snapshotMutex);
+-        m_snapshot = std::move(next);
+-    }
+ }
+
+ void EeScheduler::assertExecutor() const
+@@ -1771,7 +1793,9 @@
+ void EeScheduler::processPendingEvents()
+ {
+     assertExecutor();
+-    processDueDeadlines();
++    const uint64_t deadline = m_nextDeadlineCycle.load(std::memory_order_acquire);
++    if (m_eeCycle >= deadline)
++        processDueDeadlines();
+     const uint32_t timerInterrupts = m_pendingEeTimerInterrupts;
+     m_pendingEeTimerInterrupts = 0u;
+     for (uint32_t timer = 0u; timer < 4u; ++timer)

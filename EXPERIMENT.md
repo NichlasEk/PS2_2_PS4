@@ -122,3 +122,164 @@ Without the PCM change the native runner stopped advancing at CD sector 15272 an
 PADMAN registered handlers at both VBlank edges. The old IOP imports returned success without saving or running either handler. After implementing their delivery, PADMAN sent SIO2 polls but received all ones. A trace showed ten queued reply bytes were cleared when SIO2MAN wrote CTRL=0x3bd. Preserving those replies on START allowed port 0 to reach its stable state. A test press set bit 3 at 0x4a06b4, the first player’s pressed-button word. The word at 0x4a0708 is checked for the second player. The title script then called an isolated pointer at 0x408180. Including these pointers in basic-block discovery translated the leaf at 0x2df680. In a dedicated Wayland session a virtual keyboard sent the Linux Enter key and the Gradius V title screen appeared. Physical gamepad input remains untested.
 
 A headless Release timing on this host reached the KLOGO1 file lookup at 7.90 seconds and the MOVIE0 lookup at 31.48 seconds from launch (23.58 seconds between lookups). This measures the full interval, including asset loading and both logo sequences. The build script now initializes fresh single-configuration builds in Release mode. The timed runner was already a Release build. In a separate Wayland run with eight raster participants, KLOGO1 was requested at 8.79 seconds and MOVIE0 at 34.24 seconds (25.45 seconds between requests). With the headless runner on this host, increasing the raster participants from eight to sixteen produced similar timings.
+
+## Linux raster and VU1 performance on the US disc
+
+Compared Release builds against `cbd26b2` on a Xeon E5-2697 v3 in a private 960 × 672 Wayland compositor. Both builds used the same disc and 60 Hz host display setting. A separate compositor client sampled RGB every four pixels, excluded the FPS overlay and counted consecutive samples with different content. The window's own counter measures uploads, which can include the same picture several times. Stage 1 was the unattended demonstration after pressing Enter during the opening movie.
+
+The EE now resolves aligned accesses to ordinary RAM using fixed-size loads and stores. The GS processes RGBA texture uploads a row at a time, resolves the CT32/24 display layout outside the pixel loop, and uses x86 SIMD for bilinear filtering on FMA/SSE4.1 hosts. The Wayland presenter also checks for a new guest VBlank when the display buffer address stays the same. VU1 reuses its 64 KiB PATH1 packet buffer and copies each 16-byte unit at its original transfer cycle, including wrapped reads.
+
+For 300 uploads of a 256 × 256 RGBA texture, elapsed time fell from 358 to 45 milliseconds. Fragmented uploads, wrapped VRAM destinations, transfer register snapshots and 24/32-bit scanouts produced the same aggregate hash before and after. One million bilinear samples matched the scalar channel results. The VU and GS suites reproduced the existing two FMAC failures, and the standalone GS cache tests reproduced two existing physical-page alias failures. The XGKICK ordering, wrap and stall tests passed.
+
+Two baseline runs and two optimized runs gave the following ranges. Timings use the same offsets from the first lookup of the corresponding game asset. The movie window starts 12 seconds after lookup, during motion, and lasts nine seconds. The stage window starts 14 seconds after the ST1A101 lookup and lasts 16 seconds.
+
+| Measurement | Baseline | Optimized |
+| --- | ---: | ---: |
+| First KONAMI asset to movie lookup (seconds) | 17.96–18.23 | 16.95–17.51 |
+| Moving movie scene (distinct sampled images/s) | 14.92–15.01 | 16.04–16.13 |
+| Title screen (distinct sampled images/s) | 1.75–1.84 | 2.00 |
+| Stage 1 demonstration (distinct sampled images/s) | 13.21–13.77 | 14.52–15.21 |
+
+The title image is largely static. In the two optimized stage runs the window counter reported a median of 18 uploads/s. Profiling during the stage still placed triangle drawing, per-pixel writes and span writes at the top of the GS thread.
+
+## VU1 issue and pipeline timing on the Stage 1 demonstration
+
+This comparison starts from the optimized Linux build above. On first use of an instruction pair, the VU caches the register components it reads. The cache checks both instruction words and the VU unit, so replacing microcode at the same address refreshes the entry. The inlined issue check reads the current component deadlines. A stalled pair advances to its first possible issue cycle within the current execution budget. Outstanding PATH1 transfers still consume individual cycles. Flag writes are queued by due cycle and commit in the original slot order. Starting a microprogram now reuses the PATH1 packet storage across scheduler resets.
+
+A local capture sampled every nineteenth VU1 invocation during Stage 1 until it had 256 inputs. On replay, the original build, the optimized build and a variant forcing the pipeline commit function inline all produced the same VU register state, VU data and GIF packet digest (`20d7dbc146dbe92a`), with 355,396 guest cycles and 1,340 packets. The combined VU1 and GS suite passed 140 of 142 tests, with the same two FMAC failures as the starting build.
+
+Across six runs pinned to the same CPU, alternating the version order, median VU execution time for 15 passes over the captured inputs fell from 509.5 ms to 476.9 ms (6.4%). Forcing the commit function inline as well gave 479.6 ms, so the final build lets the compiler decide for that function. In one before/after Wayland run, Stage 1 produced 15.58 and 16.32 distinct sampled images/s respectively. The corresponding movie window measured 15.94 and 16.15, and the first logo lookup to movie lookup took 16.67 and 17.32 seconds. These end-to-end observations include run-to-run variation.
+
+## Profile-guided Linux build and bulk fromIPU transfers
+
+The fromIPU channel can release many quadwords in one servicing call. For destinations in ordinary EE RAM the runner now copies the released contiguous range, limited by both the remaining QWC and the end of RAM, and marks it modified once. Scratchpad and mirrored addresses retain the per-quadword path. The same 72 memory tests passed before and after the change, including partial DMA re-arms and output FIFO timing.
+
+To train the GCC optimizer on the VU interpreter and CPU rasterizer, use the same configured Linux build directory for both builds. Play into Stage 1 during the training run and close the window normally so GCC writes its counters. The counters stay in the build directory.
+
+```sh
+cmake -S external/PS2Recomp -B build/runtime -DGRADIUS_PGO=generate
+cmake --build build/runtime --target gradius_kernel -j4
+GRADIUS_WINDOW=1 build/runtime/gradius_kernel build/kernel-image.bin /path/to/GRADIUS_V.iso
+cmake -S external/PS2Recomp -B build/runtime -DGRADIUS_PGO=use
+cmake --build build/runtime --target gradius_kernel -j4
+```
+
+A fresh configuration defaults to `GRADIUS_PGO=off`. The same option restores the ordinary build after training.
+
+The final local build used counters from the logo, movie, title and Stage 1 demonstration plus the 256 recorded Stage 1 VU inputs. Compared with the preceding inlined build, median VU time across five alternating replay runs fell from 462.7 ms to 424.1 ms. The state, packets, data and cycle digest matched. The final memory, GS and VU suites passed 212 of 214, reproducing the two FMAC failures.
+
+In one Wayland run per build, Stage 1 rose from 16.32 to 17.97 distinct sampled images/s, the movie from 16.15 to 16.34, and the first KONAMI lookup to movie lookup fell from 17.32 to 13.46 seconds. Seven seconds of sampling during the final stage run showed DrawTriangle consuming about 27% of sampled user cycles across eight GS threads. The EE thread continued to spend substantial time interpreting VU instruction pairs and committing their results.
+
+## Native VU1 instruction pairs and Vulkan GS on the US disc
+
+The Linux runner can compile local VU1 instruction profiles ahead of time. The build specializes the upstream upper and lower operations, register scoreboard checks and writeback for the selected instruction words. Straight-line pairs can continue directly to the next compiled address. Each entry checks the live decoded words before using the specialization; VU0 and other VU1 pairs use the interpreter. Recording the Stage 1 replay reproduced all 874 observed address/word combinations and their exact execution counts. The selected 256 combinations covered 93.2% of issued pairs in this capture.
+
+Across five alternating runs pinned to one host CPU, the previous profile-guided interpreter took a median 427.3 ms and the native build took 328.9 ms for the same workload. VU register state, VU RAM and emitted GIF bytes matched the original digest (`20d7dbc146dbe92a`), with 355,396 guest cycles and 1,340 packets. The VU/GS/memory suite reproduced its two known FMAC failures (212/214 passed).
+
+The optional paraLLEl-GS backend receives the original GIF register and image commands on a bounded worker queue. Vulkan performs rasterization and scanout. A host-visible buffer supplies RGBA pixels to the existing Wayland presenter. The runner retains its existing guest interrupts and CPU-side transfer bookkeeping. On the RTX 4090, `gradius_gpu_check` verified the same triangle interior, exterior and texture-upload readback as the CPU backend, including a short REGLIST packet.
+
+Measurements on the Xeon E5-2697 v3 used the same private 960 × 672 Wayland compositor and counted distinct picture samples outside the overlay. Stage 1 uses seconds 14–30 after ST1A101 lookup. These are fixed wall-time windows in the demonstration. The deterministic VU replay measures identical guest work.
+
+| Linux configuration | Stage 1 images/s | Moving movie images/s | First logo to movie lookup |
+| --- | ---: | ---: | ---: |
+| Previous PGO interpreter and CPU GS | 17.97 | 16.34 | 13.46 s |
+| Native VU1 pairs and CPU GS | 19.10 | 16.79 | 13.32 s |
+| Native VU1 pairs and RTX 4090 Vulkan GS, two runs | 26.28 / 26.28 | 16.57 / 16.58 | 10.15 / 10.17 s |
+
+The longer Vulkan run pressed Start 75 seconds after the movie lookup before entering the title and Stage 1. A private audio-sink recording at +65 seconds had RMS 2,448 on a 16-bit scale. The movie continues to use the existing decoded-tile presentation path.
+
+An orderly window close initially crashed inside the Vulkan renderer destructor during process exit. The runner now drains and releases the Vulkan backend immediately after joining the game thread, while the graphics loaders are alive. The final build booted, played the movie, accepted Start, ran the demonstration at 26.09 distinct sampled images/s and exited with status 0 when the window was closed during Stage 1. Its SHA-256 is `9995a9386955f211e43936009f92ae3e4963f4aebb7963e0efe67b71a1983f19`.
+
+### 2026-11-29 — Stage 1 CPU budget and Vulkan compute submission cost
+
+Measured the shipped native VU1/Vulkan binary on the Xeon E5-2697 v3 and RTX 4090, from ST1A101 +14 to +30 seconds. The private 60 Hz Wayland observer counted 26.53 distinct images/s. Linux schedstat showed the hottest game thread running for 99.3% of elapsed time. The six numeric per-process NVIDIA SM utilization samples ranged from 9% to 15%.
+
+A separate diagnostic link timed VU1 execute/resume and host frame latching. Over 15.988 s it produced 397 distinct picture changes (24.83/s). Per observed change, 31.44 ms elapsed inside 355.54 VU1 calls, including GIF submission and any waits, out of 40.27 ms total. Frame latching took 4.92 ms on a separate thread and overlaps emulation. The emulated display switched framebuffer bases 24.96 times/s on each circuit. The extra timing instrumentation affects throughput. Hardware cycle sampling was denied, so the VU measurement cannot distinguish arithmetic from pipeline bookkeeping and packet handling.
+
+A standalone Vulkan test on the same RTX 4090 submitted reusable command buffers containing empty compute dispatches, with a fence wait after each submission. After 200 warmups, 2,000 measurements gave median round trips of 37.31 us (1 dispatch), 38.56 us (16 dispatches) and 47.29 us (64 dispatches). A synchronous submission per VU invocation at this workload's measured call density would spend about 13.3 ms per image on empty round trips alone. Grouping independent calls could amortize this cost. VU data dependencies, packet order, shader execution and memory transfer would need separate validation against captured guest work. The game binary was unchanged for this experiment.
+
+### 2026-11-30 — Stage 1 geometry on RTX 4090 compute
+
+The 256-call local Stage 1 replay executes the four-instruction upper VU1 transform at 0x1ab8 and its second instance at 0x1b10 a total of 6,362 times. The experiment captured the six source vectors at entry, evaluated the initial vector addition and three broadcast multiply-adds in Vulkan, and returned all four intermediate vectors. SPIR-V RoundingModeRTZ for FP32 plus explicit fused multiply-add matched the existing Xeon interpreter's rounding. All 407,168 bytes matched. Injecting the shader outputs at the interpreter's FMAC writeback boundary reproduced the reference replay hash 20d7dbc146dbe92a, including architectural state, local data memory, packet sizes and bytes, across 1,340 GIF packets. The interpreter still executed the lower instructions, flags and cycle scheduling.
+
+Median elapsed microseconds, with prebuilt pipelines and command buffers. The CPU comparison was a standalone Xeon SIMD implementation of exactly the same transform, including operand normalization. Both implementations reproduced the captured outputs bit for bit.
+
+| Captured transforms per submission | CPU SIMD | Vulkan, buffers already in GPU memory, including fence | Vulkan, including cached host staging, transfers both ways and fence |
+| ---: | ---: | ---: | ---: |
+| 32 | 0.61 | 41.03 | 42.94 |
+| 6,362 | 107.94 | 36.79 | 277.51 |
+
+The large batch combines work from across the recorded calls. Its GPU-resident result measures available throughput when the producer and consumer keep their data on the GPU. It does not establish that the live VIF/GIF stream can be batched at that size. The standalone Vulkan prototype and replay harness are under the local build/check-throughput/geometry-gpu directory. The shipping runner was unchanged. No new live FPS measurement was made.
+
+### 2026-11-30 — Direct geometry-to-raster test on Stage 1 triangles
+
+Matched the four upper VU1 transform results to the viewport multiply-add inputs within each individual captured VU invocation, then matched the three fixed-point coordinates to emitted packed XYZF2 GIF vertices in that invocation. The resulting test set contains 2,848 of 4,933 candidate triangles, 3,414 packet-local vertices, 283 packet draw calls and 77 contributing VU invocations. Packet strip/fan membership and draw order were retained. The test uses recorded connectivity and viewport offsets; it does not generate GIF packets or reproduce texture, fog, depth or GS blend state.
+
+An RTX 4090 Vulkan vertex shader reads the original FMAC operands, evaluates the transform with FP32 round-toward-zero, divides by W, applies the viewport transform, converts to fixed-point screen coordinates and feeds the rasterizer directly. The diagnostic attachment stores unique triangle IDs. All 286,720 pixels including 256,403 covered pixels matched a reference draw using the game's emitted coordinates. The final diagnostic image readback was outside the timings; no intermediate vertex readback was used.
+
+| Host submission schedule over the same capture | CPU SIMD transform + Vulkan draw | Direct Vulkan transform and draw |
+| --- | ---: | ---: |
+| All 283 packet draws in one submission, median of 500 measured iterations | 130.30 us | 88.79 us |
+| 77 ordered submissions, waiting only after the last, median of 100 iterations per run, three runs | 457.99–460.10 us | 511.37–526.35 us |
+
+Timings include updating mapped vertex inputs, submissions and final fence wait, on the Xeon E5-2697 v3. The GPU path uploads 128 bytes per vertex with captured register inputs; the CPU path uploads 16 bytes per projected vertex. Pipelines, index data and command buffers are reused. The larger batch spans multiple original invocations. These are isolated partial-render measurements, not whole-frame timings. The live runner retained SHA-256 9995a9386955f211e43936009f92ae3e4963f4aebb7963e0efe67b71a1983f19. Local harness, pass-specific timings and shaders are in build/check-throughput/gpu-draw.
+
+### 2026-11-30 — Live VIF1 barriers and GCC feedback for the specialized VU1 interpreter
+
+A VIF1 command trace from seconds 14–30 after Stage 1 lookup recorded 124,551 MSCAL launches, 81,338 FLUSHE, 90,380 FLUSHA and 2,168 FLUSH commands. Across nonempty intervals between those wait commands the maximum was seven launches. These are emulated VIF synchronization points; they do not by themselves require a host Vulkan fence. In the separate 256-input VU replay, entry PC 0x80 accounted for 96.5% of the timed VU execution (160 samples), entry 0x1d0 for 3.2% and 0x230 for 0.3%.
+
+In five interleaved Stage 1 replay runs, median VU time was 334.8 ms in the existing binary, 288.2 ms with cycle-indexed register and store retirement, and 290.6 ms with GCC feedback on the existing specialized VU code. Each reproduced 1,340 GIF packets and the reference state/data/packet hash 20d7dbc146dbe92a. With the original private pixman compositor the ordinary build measured 26.16 distinct Stage 1 images/s; the retirement experiment measured 25.61 and compiler feedback measured 29.04. The retirement experiment stayed outside the game source.
+
+The previous private compositor used llvmpipe for the Raylib window, even though the GS already used the RTX 4090. The additional Wayland tests use a private headless GLES2 compositor, with both the Raylib GL renderer and Vulkan GS confirmed as NVIDIA in the game log. The same observer counts changes outside the overlay on the same 960 × 672 output. The previous game executable measured 28.66 distinct Stage 1 images/s in that configuration.
+
+A second live capture took 1,024 consecutive launches, grouped by intervening VIF wait commands. Of 355 continuations, 353 entered at 0x80. Replaying each from the group's initial VF/VI/ACC registers while preserving its actual incoming data memory reproduced the individual packets and output RAM for all 353. A more aggressive replay used the full initial VU state and a group memory snapshot, applied observable intervening VIF input changes, and merged each worker's actual store lanes in guest order. All 353 still produced identical GIF packet bytes, but 188 had different reconstructed VU RAM and 209 had different architectural state (excluding the cumulative cycle counter). A snapshot comparison cannot detect a VIF write that stores the same value already present. This test rules out enabling that batching implementation based on matching draws alone.
+
+The CMake build now supports GCC feedback for specialized VU1 code with GRADIUS_NATIVE_VU_PGO enabled. Both GCC training and use must build the same generated translation unit. The delivered runner uses the existing VU scheduler. The experimental pipeline variants and captured disc data remain in the ignored build directory.
+
+With the GPU-backed Wayland compositor, the canonical feedback build measured 30.72 distinct Stage 1 images/s versus 28.66 for the previous executable. Moving movie images measured 17.70 versus 17.46/s. These figures are from one fixed-window run per binary. The more complex speculative candidate with ordered retirement buckets, SIMD flag handling and feedback measured 30.41 Stage 1 images/s in the same configuration. The canonical release booted through both logos, the movie, title and Stage 1, then closed normally. Its deterministic replay reproduced the reference hash and packets; 212/214 runtime tests passed, with the same two existing FMAC exceptions. CPU and Vulkan GS checks matched. Release SHA-256 9900410f671901c7c428cdaa89f117ee14022fbbf81d405eea9d9924eba536bc. The exact previous binary is retained at build/check-throughput/native-feedback/previous-release.
+
+### 2026-11-30 — First Stage 1 VU workload on the PS4 target
+
+Built the generic and profile-specialized VU1 cores with OpenOrbis and Clang for btver2. Each SELF loads the same local 256-call capture from /app0/stage.bin, executes both halves of each VU instruction pair, and hashes submitted PATH1 packet lengths and bytes, VU state and local memory. The timing excludes disc access, loading the sample, and the verification pass. A Linux binary compiled with the same Jaguar instruction set supplies the reference. The PS4 build explicitly sets and restores the SSE and x87 rounding controls; using the SDK rounding call alone gave a different digest under shadPS4. Both variants now submit 1,340 packets and match the Jaguar reference hash 2d23ad43b70c7a5b. The earlier FMA-enabled Xeon build has a different hash. Cross-target numerical parity with that build remains open.
+
+Three paired shadPS4 runs timed 15 passes each. The generic interpreter gave 567745, 531653 and 586688 microseconds, the specialized core 335517, 360629 and 372551. Median time fell from 567.75 to 360.63 ms (36.5%). The reference captures and derived profile remain local. The benchmark replaces the GS sink with packet verification and does not exercise the complete EE, IOP, graphics or audio runtime. Physical PS4 timing and gameplay FPS remain unmeasured.
+
+Packaged native benchmark GRDV20712 v0.01, SHA-256 80b635bcfa70313a6eb95883c90d294d71fb7bec01b9f37d0526cfe98ffbd9d0. PkgTool validation passed and the extracted executable, libc module, capture and reference matched the inputs. The extracted eboot passed its verification in shadPS4 and closed its report at /data/gradius-vu-replay.log. This emulator build then logs a critical message from its guest exit handler for status zero.
+
+### 2026-11-30 — First PS4 VideoOut geometry check in the Cordial shadPS4 fork
+
+Used Cordial's emulator-fd-build/shadps4, based on e3ce810f with local Cordial modifications. First ran the previously extracted benchmark eboot, then the native-video build in an isolated 1280 × 720 Wayland output. The PS4 executable decoded the emitted packed ST/RGBAQ/XYZF2 triangle lists, strips and fans into a diagnostic wireframe, selected one complete VU invocation, registered a linear A8R8G8B8 buffer and submitted one flip. The GS textures, blend state and full frame composition are outside this test.
+
+The fork acknowledged flip 1 and the guest exited with status 0. The host reference and a compositor screenshot agreed on all 640 × 448 RGB pixels of the centered diagnostic image, including 5,797 edge pixels from sample 132. The Jaguar replay digest remained 2d23ad43b70c7a5b across 1,340 packets. Video eboot SHA-256 f42317cc479a8f6f47b9c6cf1bb4b33292e6ec7ce84ea7f219dbf6a5a1a9653d. Screenshot and validation output are in build/cordial-check. Physical console execution and gameplay FPS remain unmeasured.
+
+### 2026-11-30 — Sixteen textured Stage 1 frames in the Cordial fork
+
+Captured 16 consecutive GS capture boundaries from the running Linux CPU renderer after the Stage 1 disc lookup. The capture used btver2 arithmetic without FMA contraction. Only the starting VRAM and GS commands went into the PS4 input; Linux reference images remained on the host. Across the sequence the PS4 backend processed 73,716 submitted draw batches, including 73,526 with texturing enabled. Cordial's emulator-fd-build acknowledged all 16 buffer flips and exited with status zero. Each full RGBA scanout buffer matched its independently captured Linux reference by FNV-1a-64. The compositor screenshot of the last visible 640 × 448 image matched every reference RGB pixel. The sixteen hashes were distinct.
+
+The serial OpenOrbis GS backend measured 301.7–376.3 ms per command interval, median 317.2 ms, in one Cordial run. This includes command input and scanout conversion and excludes VideoOut waits and the verification hash. This diagnostic replays GS work and does not execute the rest of the game. Eboot SHA-256 084bfbd772f9105a7cfb32b283c3d5c8cc812fc97a3d82f9a2c52c7a549a741c. Local trace SHA-256 e56440060260ead6a4214f81bcfe8f9c181d670890a48533b044d4d1d2becfac. The screenshot and final measurement log are under build/gs-ps4/check.
+
+### 2026-11-30 — Full PS4 game timing and three-scene VU1 profile
+
+Cordial shadPS4 (e3ce810f with its local modifications), private 1280 × 720 Wayland output. The control was the existing full game eboot a9e79d8c98a5169a32ec4385f87a2b2e9aa30875ca37dbcbee24ba0e43cb17e3. The candidate was 514bfc56c6e719dbff392d65d21bb1909f6682b7fd1bc3d3421ca9a8070e8e33. Each run used a fresh local memory card. Launch times include emulator startup. An external compositor observer sampled RGB changes on a four-pixel grid. Each pair of movie windows starts and ends at the first EE progress report crossing the indicated cumulative GIF count.
+
+| Measurement | Control | Candidate |
+| --- | ---: | ---: |
+| First report crossing 39 million EE blocks | 45.53 s | 10.01 s |
+| First report crossing 40 million EE blocks | 57.12 s | 11.33 s |
+| Moving FMV, GIF copies 1,500–2,400 | 3.86 images/s | 14.04 images/s |
+| Moving FMV, GIF copies 2,400–3,000 | 3.73 images/s | 13.40 images/s |
+| Stage 1 gameplay at launch +185–201 s and +201–217 s | not sampled | 26.75 and 20.56 images/s |
+
+The 39-million-block marker fell during NOW LOADING. Single runs of the complete builds include scheduling, graphics, and host variability. The shadPS4 CPU sample of the control exposed getrusage. The linked OpenOrbis libc++ steady clock requested ID 1, which Cordial implements as process user CPU time. The game and replay links now translate the SDK monotonic clock ID to Orbis ID 4. The scheduler also advances the real-time IOP from a single clock rather than the two independent timestamps previously inserted by source substitution. Snapshot vectors reuse capacity under the snapshot mutex. Three EE byte-copy loops batch plain RAM accesses within the existing block budget. A host differential check covered forward and reverse iteration, both overlap directions, partial budgets, registers and continuation PCs. Linux normal and timer-compare runs verified all 18,661 font bytes and completed their 39-million-block budgets. The host build used GRADIUS_PGO=off because the pre-existing local GS compiler feedback failed GCC's source-location check after regeneration.
+
+The IPU IDCT accumulates independent pixels across each row while retaining coefficient order and output rounding. For 4,096 deterministic test blocks ranging from empty to dense, byte pixels, signed residuals and signed intra output at strides 8, 16 and 32 matched the pinned implementation in all 15 MiB of output including padding. Median time per corpus over 29 measured passes with Clang, btver2 and contraction disabled fell from 28.04 to 9.20 ms. These timings isolate the transform. The whole-game measurements above include the clock and scheduler changes. In 4,426 EE-thread samples from moving FMV, execute_guest_block accounted for 7.2%, read_guest 6.6%, run_page_4a 6.3% and emitMacroblock 2.8%.
+
+The VU1 profile combines the existing 256-call Stage 1 trace with 256 calls each from SELECT WEAPON ARRAY and a Stage 1 effects sequence. For each additional capture the sampler took every fourth invocation from a 1,024-call sequence. The runner was built with 512 specialized address/word combinations. Five alternating Jaguar-target host replay runs produced the following medians for 15 timed passes. Each pair reproduced the same state, VU memory and GIF digest.
+
+| Capture | 256-pair Stage 1 profile | 512-pair mixed profile | Issued-pair coverage before / after |
+| --- | ---: | ---: | ---: |
+| Stage 1 | 339.38 ms | 341.30 ms | 93.20% / 95.46% |
+| SELECT WEAPON ARRAY | 406.62 ms | 332.48 ms | 58.23% / 94.59% |
+| Stage 1 effects | 300.55 ms | 297.54 ms | 90.27% / 93.94% |
+
+The corrected-clock PS4 replay in Cordial matched its Jaguar reference (1,340 packets, hash 2d23ad43b70c7a5b). In the complete game, 4,786 Stage 1 EE-thread samples attributed 20.2% to VU1Interpreter::commitReadyPipelines. Additional captures, host and PS4 profiles, screenshots and timing logs remain local under build/astra-perf. The effects capture has no confirmed boss encounter. Physical PS4 timing remains open.

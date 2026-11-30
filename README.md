@@ -61,4 +61,84 @@ In terminal mode, `EE stopped` gives the guest program counter and the reason ex
 
 The Linux runner configures the display, resets VU1 and sends its first GIF transfer. The game reads its font from the disc through its own IOP file service. The startup test compares all 18,661 returned bytes with FONT16.IGB in the supplied image, then continues into the button and message assets. To capture the displayed frame at the stopping point, set `GRADIUS_FRAME_PPM=build/display.ppm` when running the executable. The initial 640 × 448 capture after that transfer is black. The independent OpenOrbis probe still stops at the first syscall. The window and movie checks were performed on Linux. Physical PS4 execution remains untested.
 
+### Vulkan graphics and native VU1 code on Linux
+
+With a configured Linux build, fetch the pinned paraLLEl-GS renderer and train the VU compiler using the local disc. Start the game, enter Stage 1 and close the window normally to save the instruction counts.
+
+```sh
+tools/fetch_parallel_gs.sh
+cmake -S external/PS2Recomp -B build/runtime \
+    -DGRADIUS_PARALLEL_GS="$PWD/build/native/parallel-gs" -DGRADIUS_VU_NATIVE=record
+cmake --build build/runtime --target gradius_kernel -j4
+GRADIUS_WINDOW=1 GRADIUS_VU_RECORD="$PWD/build/native/game.profile" \
+    build/runtime/gradius_kernel build/kernel-image.bin /path/to/GRADIUS_V.iso
+cmake -S external/PS2Recomp -B build/runtime -DGRADIUS_VU_NATIVE="$PWD/build/native/game.profile"
+cmake --build build/runtime --target gradius_kernel -j4
+GRADIUS_WINDOW=1 build/runtime/gradius_kernel build/kernel-image.bin /path/to/GRADIUS_V.iso
+```
+
+The full PS4 build accepts additional local scene profiles after the disc path.
+For example, to add the weapon selection and Stage 1 effects captures from the
+November 30 experiment, use the following commands after generating the runtime
+and EE sources with the Linux build above.
+
+```sh
+GRADIUS_VU_PROFILE="$PWD/build/native/stage.profile" GRADIUS_VU_LIMIT=512 \
+    bash tools/build_game_ps4.sh /path/to/GRADIUS_V.iso \
+    build/astra-perf/weapon-array.profile build/astra-perf/effects.profile
+```
+
+The executable is `build/game-ps4/app0/eboot.bin`. Keep it beside its generated
+kernel image, module directory and local disc for shadPS4. Linux CMake accepts
+the same captures as a quoted semicolon-separated `GRADIUS_VU_NATIVE` list and
+uses `GRADIUS_VU_LIMIT` for the combined instruction budget. Counts for identical
+instructions at the same address are summed across captures.
+
+In a Vulkan-enabled build the window uses the GPU by default. Set `GRADIUS_GS=cpu` to select the CPU rasterizer, or `GRADIUS_GS=vulkan` to require Vulkan at startup. The local profile contains disc-derived microinstructions. Keep it and the generated source in the build directory. The compiler specializes the 256 most frequently issued address/instruction combinations and falls back to the interpreter when the microcode at an address differs. Set `-DGRADIUS_VU_NATIVE=` to build the interpreter alone.
+
+With GCC, the specialized VU1 code can also use compiler profile feedback. Keep the same build directory and VU instruction profile for both builds. On the training run, enter the stage to exercise gameplay and close the window normally so GCC writes its counters.
+
+```sh
+cmake -S external/PS2Recomp -B build/runtime -DGRADIUS_NATIVE_VU_PGO=ON -DGRADIUS_PGO=generate
+cmake --build build/runtime --target gradius_kernel -j4
+GRADIUS_WINDOW=1 build/runtime/gradius_kernel build/kernel-image.bin /path/to/disc.iso
+cmake -S external/PS2Recomp -B build/runtime -DGRADIUS_PGO=use
+cmake --build build/runtime --target gradius_kernel -j4
+```
+
 The companion [PS1_2_PS4 project](https://github.com/NichlasEk/PS1_2_PS4) contains the Little Ralph and Worms Armageddon ports.
+
+### Stage 1 VU1 benchmark for PS4
+
+From the local capture and instruction profile, build the Jaguar host reference and OpenOrbis binaries, then package the specialized build:
+
+```sh
+trace=build/check-throughput/inline-bucket/stage-samples.bin
+bash tools/build_vu_ps4.sh "$trace"
+bash tools/build_vu_ps4.sh "$trace" build/native/stage.profile
+bash tools/package_vu_ps4.sh
+```
+
+The native PKG is under `build/vu-ps4/native/`. Launching it runs the 256-call benchmark and writes the packet count, digest, elapsed time for 15 passes and reference comparison to `/data/gradius-vu-replay.log`. The package includes the local disc-derived capture. The full game's PS4 display and audio paths remain to be ported.
+
+For the Cordial shadPS4 VideoOut check, build the additional video variant and launch its eboot with the adjacent stage capture and host reference:
+
+```sh
+GRADIUS_VU_VIDEO=1 bash tools/build_vu_ps4.sh "$trace" build/native/stage.profile
+/run/media/nichlas/Kingston1TB/RobduxPs4/cordial/build/emulator-fd-build/shadps4 \
+    -g "$PWD/build/vu-ps4/native-video/app0/eboot.bin"
+```
+
+The diagnostic draws triangle edges from each VU1 call's packed GIF stream, then displays the single sample with the most covered pixels for five seconds. The elapsed VU benchmark excludes this diagnostic pass and presentation.
+
+### Render a textured Stage 1 sequence in Cordial shadPS4
+
+Build the OpenOrbis GS replay from the local Stage 1 command capture, then launch the eboot with its adjacent frame.gs and sce_module directory.
+
+```sh
+bash tools/build_gs_ps4.sh build/check-throughput/textured-live/frame.gs
+/run/media/nichlas/Kingston1TB/RobduxPs4/cordial/build/emulator-fd-build/shadps4 \
+    -g "$PWD/build/gs-ps4/app0/eboot.bin"
+```
+
+The GRGS0001 stream contains an initial 4 MiB VRAM snapshot followed by ordered draw batches, palette loads, transfers, flushes and display register snapshots. The PS4 executable rasterizes these with the CPU GS backend and presents via two VideoOut buffers. Its per-frame times in /data/gradius-gs.log include reading commands, rasterization and scanout conversion. Flip waits, checksumming and EE/VU execution are outside that measurement.
