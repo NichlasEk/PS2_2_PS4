@@ -232,6 +232,10 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   std::vector<GpuPrim> presentPrims_;
   std::vector<std::array<uint32_t, 256>> presentCluts_;
   BinScratch presentScratch_;
+  struct ClutCacheEntry { uint64_t key; uint32_t idx; };
+  ClutCacheEntry clutCache_[16]{};
+  uint32_t clutCacheCount_ = 0;
+  uint64_t clutCacheGen_ = 0;
   uint64_t lastClutGen_ = 0;
   uint64_t lastClutKey_ = 0;
   uint32_t lastFbp_ = 0;
@@ -581,6 +585,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     job.cluts.clear();
     job.cluts.swap(clutPool_);
     lastClutGen_ = 0;
+    clutCacheCount_ = 0;
     job.scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
     job.dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
     job.fbp = lastFbp_;
@@ -632,6 +637,7 @@ public:
     prims_.clear();
     clutPool_.clear();
     lastClutGen_ = 0;
+    clutCacheCount_ = 0;
     lastClutKey_ = 0;
     clutCbp_[0] = 0xFFFFFFFFu;
     clutCbp_[1] = 0xFFFFFFFFu;
@@ -867,6 +873,71 @@ public:
       if (b.vertexCount < 3u) return;
     }
 
+    const uint32_t scx0 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x0);
+    const uint32_t scx1 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x1);
+    const uint32_t scy0 = std::min<uint32_t>(kGameH - 1u, ctx.scissor.y0);
+    const uint32_t scy1 = std::min<uint32_t>(kGameH - 1u, ctx.scissor.y1);
+    if (scx0 > scx1 || scy0 > scy1)
+      return;
+
+    const auto &v0 = b.vertices[0];
+    const auto &v1 = (primKind == 3u) ? b.vertices[0] : b.vertices[1];
+    const auto &v2 = (primKind == 0u) ? b.vertices[2] : v1;
+
+    const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
+    const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
+    const float fScx0 = static_cast<float>(scx0);
+    const float fScx1 = static_cast<float>(scx1);
+    const float fScy0 = static_cast<float>(scy0);
+    const float fScy1 = static_cast<float>(scy1);
+
+    float fx0, fy0, fz0 = 0.0f, fx1, fy1, fz1 = 0.0f, fx2 = 0.0f, fy2 = 0.0f, fz2 = 0.0f;
+    float invDen = 0.0f;
+    bool flipX = false, flipY = false;
+    if (primKind == 1u) {
+      const float x0 = v0.x - ofx;
+      const float y0 = v0.y - ofy;
+      const float x1 = v1.x - ofx;
+      const float y1 = v1.y - ofy;
+      flipX = (x0 > x1);
+      flipY = (y0 > y1);
+      fx0 = flipX ? x1 : x0;
+      fx1 = flipX ? x0 : x1;
+      fy0 = flipY ? y1 : y0;
+      fy1 = flipY ? y0 : y1;
+      if (fx1 < fScx0 || fx0 > fScx1 || fy1 < fScy0 || fy0 > fScy1)
+        return;
+      fz1 = static_cast<float>(v1.z);
+    } else if (primKind == 0u) {
+      fx0 = v0.x - ofx;
+      fy0 = v0.y - ofy;
+      fx1 = v1.x - ofx;
+      fy1 = v1.y - ofy;
+      fx2 = v2.x - ofx;
+      fy2 = v2.y - ofy;
+      const float minX = std::min({fx0, fx1, fx2});
+      const float maxX = std::max({fx0, fx1, fx2});
+      const float minY = std::min({fy0, fy1, fy2});
+      const float maxY = std::max({fy0, fy1, fy2});
+      if (maxX < fScx0 || minX > fScx1 || maxY < fScy0 || minY > fScy1)
+        return;
+      const float denom =
+          (fy1 - fy2) * (fx0 - fx2) + (fx2 - fx1) * (fy0 - fy2);
+      if (std::fabs(denom) < 1.0e-6f)
+        return;
+      invDen = 1.0f / denom;
+      fz0 = static_cast<float>(v0.z);
+      fz1 = static_cast<float>(v1.z);
+      fz2 = static_cast<float>(v2.z);
+    } else {
+      fx0 = v0.x - ofx;
+      fy0 = v0.y - ofy;
+      fz0 = static_cast<float>(v0.z);
+      fx1 = v1.x - ofx;
+      fy1 = v1.y - ofy;
+      fz1 = static_cast<float>(v1.z);
+    }
+
     if (!prims_.empty() &&
         (ctx.frame.fbp != lastFbp_ || ctx.frame.psm != lastFpsm_ || prims_.size() >= kMaxPrims)) {
       flushRasterOnlyLocked();
@@ -877,65 +948,35 @@ public:
     lastFpsm_ = ctx.frame.psm;
     lastZbp_ = ctx.zbuf.zbp;
 
-    GpuPrim gp{};
-    const auto &v0 = b.vertices[0];
-    const auto &v1 = (primKind == 3u) ? b.vertices[0] : b.vertices[1];
-    const auto &v2 = (primKind == 0u) ? b.vertices[2] : v1;
+    GpuPrim &gp = prims_.emplace_back();
+    gp.fx0 = fx0; gp.fy0 = fy0; gp.fz0 = fz0;
+    gp.fx1 = fx1; gp.fy1 = fy1; gp.fz1 = fz1;
+    gp.fx2 = fx2; gp.fy2 = fy2; gp.fz2 = fz2;
+    gp.invDen = invDen;
 
-    const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
-    const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
     const bool fst = st.prim.fst;
     auto texCoordU = [fst](const GSVertex &v) -> float {
-      return fst ? (static_cast<float>(v.u) / 16.0f) : v.s;
+      return fst ? (static_cast<float>(v.u) * (1.0f / 16.0f)) : v.s;
     };
     auto texCoordV = [fst](const GSVertex &v) -> float {
-      return fst ? (static_cast<float>(v.v) / 16.0f) : v.t;
+      return fst ? (static_cast<float>(v.v) * (1.0f / 16.0f)) : v.t;
     };
 
     if (primKind == 1u) {
-      const float x0 = v0.x - ofx;
-      const float y0 = v0.y - ofy;
-      const float x1 = v1.x - ofx;
-      const float y1 = v1.y - ofy;
-      const bool flipX = (x0 > x1);
-      const bool flipY = (y0 > y1);
-      gp.fx0 = std::min(x0, x1);
-      gp.fy0 = std::min(y0, y1);
-      gp.fx1 = std::max(x0, x1);
-      gp.fy1 = std::max(y0, y1);
-      gp.fz1 = static_cast<float>(v1.z);
       gp.s0 = flipX ? texCoordU(v1) : texCoordU(v0);
       gp.s1 = flipX ? texCoordU(v0) : texCoordU(v1);
       gp.t0 = flipY ? texCoordV(v1) : texCoordV(v0);
       gp.t1 = flipY ? texCoordV(v0) : texCoordV(v1);
       gp.q0 = v0.q; gp.q1 = v1.q;
+      gp.s2 = 0.0f; gp.t2 = 0.0f; gp.q2 = 0.0f;
     } else if (primKind == 0u) {
-      gp.fx0 = v0.x - ofx;
-      gp.fy0 = v0.y - ofy;
-      gp.fz0 = static_cast<float>(v0.z);
-      gp.fx1 = v1.x - ofx;
-      gp.fy1 = v1.y - ofy;
-      gp.fz1 = static_cast<float>(v1.z);
-      gp.fx2 = v2.x - ofx;
-      gp.fy2 = v2.y - ofy;
-      gp.fz2 = static_cast<float>(v2.z);
-      const float denom =
-          (gp.fy1 - gp.fy2) * (gp.fx0 - gp.fx2) + (gp.fx2 - gp.fx1) * (gp.fy0 - gp.fy2);
-      if (std::fabs(denom) < 1.0e-6f)
-        return;
-      gp.invDen = 1.0f / denom;
       gp.s0 = texCoordU(v0); gp.t0 = texCoordV(v0); gp.q0 = v0.q;
       gp.s1 = texCoordU(v1); gp.t1 = texCoordV(v1); gp.q1 = v1.q;
       gp.s2 = texCoordU(v2); gp.t2 = texCoordV(v2); gp.q2 = v2.q;
     } else {
-      gp.fx0 = v0.x - ofx;
-      gp.fy0 = v0.y - ofy;
-      gp.fz0 = static_cast<float>(v0.z);
-      gp.fx1 = v1.x - ofx;
-      gp.fy1 = v1.y - ofy;
-      gp.fz1 = static_cast<float>(v1.z);
       gp.s0 = texCoordU(v0); gp.t0 = texCoordV(v0); gp.q0 = v0.q;
       gp.s1 = texCoordU(v1); gp.t1 = texCoordV(v1); gp.q1 = v1.q;
+      gp.s2 = 0.0f; gp.t2 = 0.0f; gp.q2 = 0.0f;
     }
 
     auto packRgba = [](const GSVertex &v) -> uint32_t {
@@ -967,9 +1008,12 @@ public:
     if (st.prim.tme) {
       const auto &tex = ctx.tex0;
       tpsm = tex.psm & 0x3Fu;
-      uint32_t twLog = 0, thLog = 0;
-      while ((1u << twLog) < st.textureWidth && twLog < 10u) ++twLog;
-      while ((1u << thLog) < st.textureHeight && thLog < 10u) ++thLog;
+      const uint32_t twLog = st.textureWidth > 1u
+          ? std::min<uint32_t>(10u, 32u - static_cast<uint32_t>(__builtin_clz(st.textureWidth - 1u)))
+          : 0u;
+      const uint32_t thLog = st.textureHeight > 1u
+          ? std::min<uint32_t>(10u, 32u - static_cast<uint32_t>(__builtin_clz(st.textureHeight - 1u)))
+          : 0u;
       gp.texInfo = (tex.tbp0 & 0x3FFFu) | ((tex.tbw & 0x3Fu) << 14) |
                    (twLog << 20) | (thLog << 24) | ((tex.tcc & 1u) << 28) |
                    ((tex.tfx & 3u) << 29) | (fbaBit << 31);
@@ -983,7 +1027,24 @@ public:
                                  (uint64_t(st.texa.ta0) << 24) |
                                  (uint64_t(st.texa.ta1) << 32) |
                                  (uint64_t(st.texa.aem ? 1u : 0u) << 40);
-        if (clutPool_.empty() || clutGen_ != lastClutGen_ || clutKey != lastClutKey_) {
+        if (clutGen_ != clutCacheGen_) {
+          clutCacheCount_ = 0;
+          clutCacheGen_ = clutGen_;
+        }
+        bool found = false;
+        if (!clutPool_.empty() && clutGen_ == lastClutGen_ && clutKey == lastClutKey_) {
+          clutIdx = static_cast<uint32_t>((clutPool_.size() - 1u) * 256u);
+          found = true;
+        } else {
+          for (uint32_t ci = 0; ci < clutCacheCount_; ++ci) {
+            if (clutCache_[ci].key == clutKey) {
+              clutIdx = clutCache_[ci].idx;
+              found = true;
+              break;
+            }
+          }
+        }
+        if (!found) {
           if (clutPool_.size() < kMaxCluts) {
             clutPool_.emplace_back();
             auto &dst = clutPool_.back();
@@ -992,12 +1053,12 @@ public:
             const uint32_t clutBase = (static_cast<uint32_t>(tex.csa) & csaMask) << 4u;
             const bool eightBit = (tpsm == GS_PSM_T8 || tpsm == GS_PSM_T8H);
             const bool fourBit = !eightBit;
-            for (uint32_t i = 0; i < 256u; ++i) {
-              const uint32_t srcIdx = fourBit ? (i & 15u) : i;
-              uint32_t ci = (clutBase + srcIdx) & (sixteenBit ? 0x1FFu : 0x0FFu);
+            const uint32_t nEntries = fourBit ? 16u : 256u;
+            for (uint32_t i = 0; i < nEntries; ++i) {
+              uint32_t ci = (clutBase + i) & (sixteenBit ? 0x1FFu : 0x0FFu);
               if (!sixteenBit && tex.csm == 0u && eightBit) {
-                const uint32_t blk = std::min((srcIdx & 0xF0u) + clutBase, 240u);
-                ci = blk + (srcIdx & 0x0Fu);
+                const uint32_t blk = std::min((i & 0xF0u) + clutBase, 240u);
+                ci = blk + (i & 0x0Fu);
               }
               if (sixteenBit) {
                 dst[i] = readRgba16(clutRam_[ci], st.texa.ta0, st.texa.ta1, st.texa.aem);
@@ -1012,9 +1073,13 @@ public:
             }
             lastClutGen_ = clutGen_;
             lastClutKey_ = clutKey;
+            clutIdx = static_cast<uint32_t>((clutPool_.size() - 1u) * 256u);
+            if (clutCacheCount_ < 16u)
+              clutCache_[clutCacheCount_++] = {clutKey, clutIdx};
+          } else {
+            clutIdx = static_cast<uint32_t>((clutPool_.size() - 1u) * 256u);
           }
         }
-        clutIdx = static_cast<uint32_t>((clutPool_.size() - 1u) * 256u);
       }
     }
     gp.clutAndPsm = (clutIdx & 0xFFFFFu) | (tpsm << 20) | (wms << 26) |
@@ -1028,10 +1093,6 @@ public:
     gp.fogCol = uint32_t(st.fogR) | (uint32_t(st.fogG) << 8) |
                 (uint32_t(st.fogB) << 16) | ((st.texa.aem ? 1u : 0u) << 24);
 
-    const uint32_t scx0 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x0);
-    const uint32_t scx1 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x1);
-    const uint32_t scy0 = std::min<uint32_t>(kGameH - 1u, ctx.scissor.y0);
-    const uint32_t scy1 = std::min<uint32_t>(kGameH - 1u, ctx.scissor.y1);
     gp.sc0 = scx0 | (scy0 << 16);
     gp.sc1 = scx1 | (scy1 << 16);
     gp.fbmsk = ctx.frame.fbmsk;
@@ -1042,8 +1103,6 @@ public:
     const uint32_t maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFull);
     gp.clampReg = std::min(minU, 255u) | (std::min(maxU, 255u) << 8) |
                   (std::min(minV, 255u) << 16) | (std::min(maxV, 255u) << 24);
-
-    prims_.push_back(gp);
   }
 
   void Flush() override {}
@@ -1091,6 +1150,7 @@ public:
       presentCluts_.clear();
       presentCluts_.swap(clutPool_);
       lastClutGen_ = 0;
+      clutCacheCount_ = 0;
     }
 
     const bool hasPrims = !presentPrims_.empty() &&
