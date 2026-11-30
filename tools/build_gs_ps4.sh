@@ -47,13 +47,23 @@ Path(sys.argv[2]).write_text('#pragma once\n#include <atomic>\n#include <cstdint
 PY
 echo '#define PS2_IF_AGRESSIVE_LOGS(...)' > "$out/include/ps2_log.h"
 echo 'namespace ThreadNaming { inline void SetCurrentThreadName(const char *) {} }' > "$out/include/ThreadNaming.h"
+# Assemble PS4 GCN CT32 scanout compute shader to raw binary header
+llvm-mc -arch=amdgcn -mcpu=bonaire -filetype=obj src/ps4/gs_replay/scanout_ct32.s -o "$out/scanout_ct32.o"
+llvm-objcopy -O binary --only-section=.text "$out/scanout_ct32.o" "$out/scanout_ct32.bin"
+python3 - "$out/scanout_ct32.bin" "$out/include/scanout_ct32_bin.inc" <<'PYSH'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+vals = ", ".join(f"0x{b:02x}" for b in data)
+Path(sys.argv[2]).write_text(f"static const uint8_t kScanoutCt32Bin[{len(data)}] = {{{vals}}};\n")
+PYSH
 flags=(-std=c++20 -O3 -march=btver2 -ffp-contract=off -fno-math-errno -fno-trapping-math -I"$out/include" -I"$runtime/include" -I"$runtime/src/lib" -ffunction-sections -fdata-sections)
 ps4=(--target=x86_64-pc-freebsd12-elf --sysroot="$sdk" -nostdinc++ -isystem "$sdk/include/c++/v1" -isystem "$sdk/include" -D_GNU_SOURCE -D__ORBIS__ -fPIC)
 for source in "$out/gs.cpp" "$runtime/src/lib/gs/ps2_gs_memory.cpp" src/ps4/gs_replay/main.cpp; do
     clang++ "${flags[@]}" "${ps4[@]}" -c "$source" -o "$out/$(basename "$source" .cpp).o"
 done
 ld.lld -m elf_x86_64 -pie --gc-sections --script "$sdk/link.x" --eh-frame-hdr -L"$sdk/lib" \
-    "$sdk/lib/crt1.o" "$out/main.o" "$out/gs.o" "$out/ps2_gs_memory.o" -lSceVideoOut -lc++ -lc++abi -lc -lkernel -o "$out/replay.elf"
+    "$sdk/lib/crt1.o" "$out/main.o" "$out/gs.o" "$out/ps2_gs_memory.o" -lSceGnmDriver -lSceVideoOut -lc++ -lc++abi -lc -lkernel -o "$out/replay.elf"
 "$sdk/bin/linux/create-fself" -in "$out/replay.elf" -out "$out/replay.oelf" --eboot "$out/app0/eboot.bin" --paid 0x3800000000000011
 cp "$sdk/samples/graphics/sce_module/libc.prx" "$out/app0/sce_module/"
 cp "$trace" "$out/app0/frame.gs"
