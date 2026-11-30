@@ -47,21 +47,25 @@
      }
 
      const bool scratch = isScratchpad(address);
-@@ -981,6 +986,13 @@
-
+@@ -981,6 +986,17 @@
+ 
      if (isGsPrivReg(address))
      {
 +        // A display update belongs after all earlier VIF/GIF work. Keep
 +        // interrupt masks and BUSDIR on the EE, which owns both registers.
-+        if (address < 0x12000100u && gfx::active() && !gfx::onWorker()) {
++        if (address < 0x12000100u && gfx::active() && !gfx::onWorker() && !gfx::onGsWorker()) {
 +            gfx::submit([this, address, value](gfx::Buffer &) { write32(address, value); });
++            return;
++        }
++        if (address < 0x12000100u && gfx::onWorker() && gfx::gsActive()) {
++            gfx::submitGs([this, address, value]() { write32(address, value); });
 +            return;
 +        }
 +        if ((address & ~7u) == 0x12001080u) gfx::wait();
          uint32_t off = address & 7;
          const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
          if (regOff == kGsCsrRegOffset)
-@@ -992,8 +1004,8 @@
+@@ -992,8 +1008,8 @@
          else if (uint64_t *reg = gsRegPtr(gs_regs, address))
          {
              uint64_t mask = 0xFFFFFFFFULL << (off * 8);
@@ -72,14 +76,18 @@
          }
          return;
      }
-@@ -1041,6 +1053,13 @@
-
+@@ -1041,6 +1057,17 @@
+ 
      if (isGsPrivReg(address))
      {
 +        // A display update belongs after all earlier VIF/GIF work. Keep
 +        // interrupt masks and BUSDIR on the EE, which owns both registers.
-+        if (address < 0x12000100u && gfx::active() && !gfx::onWorker()) {
++        if (address < 0x12000100u && gfx::active() && !gfx::onWorker() && !gfx::onGsWorker()) {
 +            gfx::submit([this, address, value](gfx::Buffer &) { write64(address, value); });
++            return;
++        }
++        if (address < 0x12000100u && gfx::onWorker() && gfx::gsActive()) {
++            gfx::submitGs([this, address, value]() { write64(address, value); });
 +            return;
 +        }
 +        if ((address & ~7u) == 0x12001080u) gfx::wait();
@@ -188,14 +196,15 @@
      if (!data || sizeBytes < 16)
          return;
 
-@@ -2414,6 +2462,15 @@
-
+@@ -2414,6 +2462,16 @@
+ 
  bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
  {
 +    // These fast paths borrow guest RAM and update DMAC registers on success.
 +    if (gfx::active() && !gfx::onWorker()) {
 +        bool handled = false;
 +        gfx::runAndWait([&](gfx::Buffer &) {
++            gfx::waitGs();
 +            handled = tryProcessNativeGifImageUploadChain(gs, tadr, chcr);
 +        });
 +        return handled;
@@ -204,26 +213,22 @@
      static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
      static constexpr uint32_t D_STAT = 0x1000E010u;
      static constexpr uint32_t D_CTRL = 0x1000E000u;
-@@ -2588,6 +2645,7 @@
+@@ -2588,6 +2646,7 @@
      m_seenGifCopy = true;
      m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
      gs.uploadImageNative(setupRegs[0], setupRegs[1], setupRegs[2], setupRegs[3], imageData, imageBytes);
 +    gfx::noteGifPacket();
-
+ 
      m_ioRegisters[GIF_CHANNEL + 0x30u] = finalTadr;
      m_ioRegisters[GIF_CHANNEL + 0x40u] = 0u;
-@@ -2610,6 +2668,15 @@
-
+@@ -2610,6 +2669,11 @@
+ 
  bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
  {
-+    // These fast paths borrow guest RAM and update DMAC registers on success.
-+    if (gfx::active() && !gfx::onWorker()) {
-+        bool handled = false;
-+        gfx::runAndWait([&](gfx::Buffer &) {
-+            handled = tryProcessNativeGifPackedChain(gs, tadr, chcr);
-+        });
-+        return handled;
-+    }
++    // In threaded mode, fall through to the async Path 3 chain queue instead of
++    // stalling EE with runAndWait() on every packed GIF DMA.
++    if (gfx::active() && !gfx::onWorker() && !gfx::onGsWorker())
++        return false;
 +
      static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
      static constexpr uint32_t D_STAT = 0x1000E010u;
@@ -274,14 +279,20 @@
  #include "ps2_runtime.h"
  #include "ps2_log.h"
  #include "ps2_stubs.h"
-@@ -750,41 +752,42 @@
+@@ -750,41 +752,48 @@
 
      m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
      m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
 -                                    { m_gs.processGIFPacket(data, size); });
 +                                    {
-+                                        m_gs.processGIFPacket(data, size);
-+                                        gfx::noteGifPacket();
++                                        if (gfx::gsActive()) {
++                                            gfx::submitGsPacket(data, size, [this](const uint8_t *p, uint32_t n) {
++                                                m_gs.processGIFPacket(p, n);
++                                            });
++                                        } else {
++                                            m_gs.processGIFPacket(data, size);
++                                            gfx::noteGifPacket();
++                                        }
 +                                    });
      m_memory.setGifArbiter(&m_gifArbiter);
      m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)

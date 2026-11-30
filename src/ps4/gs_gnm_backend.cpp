@@ -190,7 +190,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   uint8_t *rasterShaderMem_ = nullptr;
   uint8_t *scanoutShaderMem_ = nullptr;
   uint8_t *scanoutRgbaShaderMem_ = nullptr;
-  uint32_t *ct32ScanoutLut_ = nullptr;
+  uint32_t *ct32ScanoutLut_[kDcbSlots]{};
   uint32_t *dcbSlot_[kDcbSlots]{};
   bool initialized_ = false;
   uint32_t flipSequence_ = 0;
@@ -325,9 +325,10 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     rasterShaderMem_ = aux;
     scanoutShaderMem_ = aux + 0x10000;
     scanoutRgbaShaderMem_ = aux + 0x18000;
-    ct32ScanoutLut_ = reinterpret_cast<uint32_t *>(aux + 0x20000);
-    for (unsigned i = 0; i < kDcbSlots; ++i)
-      dcbSlot_[i] = reinterpret_cast<uint32_t *>(aux + 0x30000 + i * kDcbSlotBytes);
+    for (unsigned i = 0; i < kDcbSlots; ++i) {
+      dcbSlot_[i] = reinterpret_cast<uint32_t *>(aux + 0x20000 + i * kDcbSlotBytes);
+      ct32ScanoutLut_[i] = reinterpret_cast<uint32_t *>(aux + 0x40000 + i * 0x4000u);
+    }
 
     GSMem::InitLookupTables();
     memcpy(lutsPtr_ + 0x000000u, &GSMem::PageTableC32, sizeof(GSMem::PageTableC32));
@@ -391,7 +392,9 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     }
     for (uint32_t y = 0; y < 32u; ++y)
       for (uint32_t x = 0; x < 64u; ++x)
-        ct32ScanoutLut_[(y << 6) | x] = GSMem::TargetOffset<GSMem::C32>(0u, 1u, x, y);
+        ct32ScanoutLut_[0][(y << 6) | x] = GSMem::TargetOffset<GSMem::C32>(0u, 1u, x, y);
+    for (unsigned i = 1; i < kDcbSlots; ++i)
+      memcpy(ct32ScanoutLut_[i], ct32ScanoutLut_[0], 2048u * 4u);
 
     writeShaderWithInfo(rasterShaderMem_, kGsRasterCsBin, sizeof(kGsRasterCsBin),
                         0x52415354u, 0x47535635u);
@@ -535,6 +538,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
       const bool ok = binScene(job.scene, job.prims, job.cluts, flushScratch_);
       Pm4Builder pm4{job.dcb, 0};
       if (ok) {
+        pm4.computeBarrier();
         emitRasterDispatch(pm4, job.scene, job.fbp, job.fbw, job.fpsm, job.zbp);
         pm4.computeBarrier();
       }
@@ -1126,6 +1130,7 @@ public:
     unsigned fbSlot = 0;
     uint8_t *scene = nullptr;
     uint32_t *dcb = nullptr;
+    uint32_t *scanLut = nullptr;
     uint32_t sourceFbp = 0;
     uint32_t rasterFbw = 10u;
     uint32_t rasterFpsm = GS_PSM_CT32;
@@ -1139,7 +1144,9 @@ public:
       seq = ++flipSequence_;
       fbSlot = (seq - 1u) % kFbCount;
       scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
-      dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
+      const unsigned dcbIdx = (dcbCursor_++) % kDcbSlots;
+      dcb = dcbSlot_[dcbIdx];
+      scanLut = ct32ScanoutLut_[dcbIdx];
       sourceFbp = lastFbp_;
       rasterFbw = lastFbw_;
       rasterFpsm = lastFpsm_;
@@ -1157,6 +1164,7 @@ public:
                           binScene(scene, presentPrims_, presentCluts_, presentScratch_);
 
     Pm4Builder pm4{dcb, 0};
+    pm4.computeBarrier();
     if (hasPrims) {
       emitRasterDispatch(pm4, scene, sourceFbp, rasterFbw, rasterFpsm, rasterZbp);
       pm4.computeBarrier();
@@ -1196,10 +1204,16 @@ public:
     const uint64_t fbAddr =
         reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);
 
+    // Store the 4 scanout parameters in this DCB's private LUT slot so async GPU frames never race.
+    scanLut[2048u] = fbp * 8192u;
+    scanLut[2049u] = fbw;
+    scanLut[2050u] = originX;
+    scanLut[2051u] = (originY1 & 0x7FFu) | ((originY2 & 0x7FFu) << 11) | (blendAlp << 22);
+
     uint32_t sUser[16];
     makeDisplayTSharp(sUser + 0, fbAddr, kScreenW, kScreenH);
     makeBufferVSharp(sUser + 8, reinterpret_cast<uint64_t>(vramPtr_), kVramSize);
-    makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(ct32ScanoutLut_), 2064u * 4u);
+    makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(scanLut), 2064u * 4u);
     pm4.setShRegCompute(0x240u, sUser, 16);
     pm4.dispatchDirect(120u, 90u, 1u);
     pm4.prepareFlip();
@@ -1210,11 +1224,6 @@ public:
     {
       std::unique_lock<std::mutex> slock(submitMutex_);
       submitCv_.wait(slock, [&] { return completedSubmitOrder_ == myOrder; });
-      // Store the 4 scanout parameters at offset 2048*4 = 8192 in the CT32 LUT buffer
-      ct32ScanoutLut_[2048u] = fbp * 8192u;
-      ct32ScanoutLut_[2049u] = fbw;
-      ct32ScanoutLut_[2050u] = originX;
-      ct32ScanoutLut_[2051u] = (originY1 & 0x7FFu) | ((originY2 & 0x7FFu) << 11) | (blendAlp << 22);
       sceGnmFlushGarlic();
       submitOk = (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
                                                     videoHandle, fbSlot, 1, seq) >= 0);
@@ -1259,8 +1268,11 @@ public:
     const unsigned fbSlot = (seq - 1u) % kFbCount;
     memcpy(movieBuf_, rgba, bytes);
 
-    uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
+    const unsigned dcbIdx = (dcbCursor_++) % kDcbSlots;
+    uint32_t *dcb = dcbSlot_[dcbIdx];
+    uint32_t *scanLut = ct32ScanoutLut_[dcbIdx];
     Pm4Builder pm4{dcb, 0};
+    pm4.computeBarrier();
 
     const uint64_t scanAddr = reinterpret_cast<uint64_t>(scanoutRgbaShaderMem_);
     uint32_t sPgm[2] = {static_cast<uint32_t>(scanAddr >> 8),
@@ -1277,11 +1289,15 @@ public:
 
     const uint64_t fbAddr =
         reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);
+    scanLut[2048u] = (width << 16u) / 960u;
+    scanLut[2049u] = 0u;
+    scanLut[2050u] = width;
+    scanLut[2051u] = (height << 16u) / 720u;
 
     uint32_t sUser[16];
     makeDisplayTSharp(sUser + 0, fbAddr, kScreenW, kScreenH);
     makeBufferVSharp(sUser + 8, reinterpret_cast<uint64_t>(movieBuf_), bytes);
-    makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(ct32ScanoutLut_), 2064u * 4u);
+    makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(scanLut), 2064u * 4u);
     pm4.setShRegCompute(0x240u, sUser, 16);
     pm4.dispatchDirect(120u, 90u, 1u);
     pm4.prepareFlip();
@@ -1292,10 +1308,6 @@ public:
     {
       std::unique_lock<std::mutex> slock(submitMutex_);
       submitCv_.wait(slock, [&] { return completedSubmitOrder_ == myOrder; });
-      ct32ScanoutLut_[2048u] = (width << 16u) / 960u;
-      ct32ScanoutLut_[2049u] = 0u;
-      ct32ScanoutLut_[2050u] = width;
-      ct32ScanoutLut_[2051u] = (height << 16u) / 720u;
       sceGnmFlushGarlic();
       submitOk = (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
                                                     handle_, fbSlot, 1, seq) >= 0);

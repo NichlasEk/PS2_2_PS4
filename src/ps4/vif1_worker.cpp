@@ -3,6 +3,7 @@
 #include <array>
 #include <atomic>
 #include <condition_variable>
+#include <cstring>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -11,9 +12,112 @@
 namespace GradiusGraphics {
 namespace {
 thread_local bool consuming = false;
+thread_local bool consumingGs = false;
 thread_local bool isolatedContext = false;
 thread_local bool emittedGif = false;
 std::atomic<uint64_t> gifBatches{0};
+
+struct GsJob {
+    bool isPacket = false;
+    uint32_t size = 0;
+    std::vector<uint8_t> bytes;
+    GsPacketFn packetFn;
+    GsCallback callback;
+};
+
+class GsQueue {
+    static constexpr unsigned capacity = 128;
+    std::array<GsJob, capacity> slots;
+    std::mutex mutex;
+    std::condition_variable ready, completed;
+    uint64_t submitted = 0, claimed = 0;
+    std::atomic<uint64_t> retired{0};
+    std::exception_ptr failure;
+    bool stopping = false;
+    std::thread worker;
+
+    void run() {
+        consumingGs = true;
+        for (;;) {
+            unsigned idx = 0;
+            bool skip = false;
+            {
+                std::unique_lock lock(mutex);
+                ready.wait(lock, [&] { return claimed != submitted || stopping; });
+                if (claimed == submitted) return;
+                idx = static_cast<unsigned>(claimed++ % capacity);
+                skip = bool(failure);
+            }
+            GsJob &job = slots[idx];
+            std::exception_ptr error;
+            try {
+                if (!skip) {
+                    if (job.isPacket) {
+                        job.packetFn(job.bytes.data(), job.size);
+                        gifBatches.fetch_add(1, std::memory_order_release);
+                    } else if (job.callback) {
+                        job.callback();
+                    }
+                }
+            } catch (...) {
+                error = std::current_exception();
+            }
+            job.packetFn = nullptr;
+            job.callback = nullptr;
+            {
+                std::lock_guard lock(mutex);
+                if (error && !failure) failure = error;
+                retired.store(claimed, std::memory_order_release);
+            }
+            completed.notify_all();
+        }
+    }
+
+public:
+    GsQueue() {
+        for (auto &s : slots) s.bytes.reserve(8192);
+        worker = std::thread([this] { run(); });
+    }
+    ~GsQueue() {
+        {
+            std::lock_guard lock(mutex);
+            stopping = true;
+        }
+        ready.notify_one();
+        worker.join();
+    }
+    void pushPacket(const uint8_t *data, uint32_t size, GsPacketFn fn) {
+        {
+            std::unique_lock lock(mutex);
+            completed.wait(lock, [&] { return submitted - retired.load(std::memory_order_acquire) < capacity; });
+            if (failure) std::rethrow_exception(failure);
+            GsJob &job = slots[submitted++ % capacity];
+            job.isPacket = true;
+            job.size = size;
+            if (job.bytes.size() < size) job.bytes.resize(size);
+            if (size) std::memcpy(job.bytes.data(), data, size);
+            job.packetFn = std::move(fn);
+        }
+        ready.notify_one();
+    }
+    void pushCallback(GsCallback cb) {
+        {
+            std::unique_lock lock(mutex);
+            completed.wait(lock, [&] { return submitted - retired.load(std::memory_order_acquire) < capacity; });
+            if (failure) std::rethrow_exception(failure);
+            GsJob &job = slots[submitted++ % capacity];
+            job.isPacket = false;
+            job.size = 0;
+            job.callback = std::move(cb);
+        }
+        ready.notify_one();
+    }
+    void drain() {
+        std::unique_lock lock(mutex);
+        completed.wait(lock, [&] { return retired.load(std::memory_order_acquire) == submitted; });
+        if (failure) std::rethrow_exception(failure);
+    }
+};
 
 struct Job {
     Command command;
@@ -106,16 +210,22 @@ public:
     }
 };
 
-// Only the EE creates, waits on or destroys this queue. Thread creation
-// precedes the first submitted command, and shutdown joins the thread.
+// Only the EE creates, waits on or destroys these queues. Thread creation
+// precedes the first submitted command, and shutdown joins both threads in order.
+std::unique_ptr<GsQueue> gsQueue;
 std::unique_ptr<Queue> queue;
 bool pending = false;
 }
 
-void start() { queue = std::make_unique<Queue>(); }
-bool hasPending() { return !consuming && pending; }
-bool active() { return consuming || bool(queue); }
+void start() {
+    gsQueue = std::make_unique<GsQueue>();
+    queue = std::make_unique<Queue>();
+}
+bool hasPending() { return !consuming && !consumingGs && pending; }
+bool active() { return consuming || consumingGs || bool(queue); }
+bool gsActive() { return !consumingGs && bool(gsQueue); }
 bool onWorker() { return consuming; }
+bool onGsWorker() { return consumingGs; }
 bool isolatedVu() { return isolatedContext; }
 void noteGifPacket(bool nativePacked) {
     if (consuming) emittedGif = true;
@@ -126,22 +236,37 @@ void submit(Command command, Buffer buffer, bool isolated) {
     queue->push({std::move(command), std::move(buffer), isolated});
     pending = true;
 }
+void submitGsPacket(const uint8_t *data, uint32_t size, GsPacketFn fn) {
+    gsQueue->pushPacket(data, size, std::move(fn));
+}
+void submitGs(GsCallback cb) {
+    gsQueue->pushCallback(std::move(cb));
+}
+void waitGs() {
+    if (!consumingGs && gsQueue) {
+        gsQueue->drain();
+    }
+}
 void wait() {
-    if (!consuming && pending) {
+    if (consuming || consumingGs) return;
+    if (pending) {
         queue->drain();
+        if (gsQueue) gsQueue->drain();
         pending = false;
     }
 }
 void finish() {
-    if (!queue) return;
+    if (!queue && !gsQueue) return;
     try {
         wait();
     } catch (...) {
         pending = false;
         queue.reset();
+        gsQueue.reset();
         throw;
     }
     queue.reset();
+    gsQueue.reset();
 }
 Buffer takeBuffer() { return queue ? queue->take() : Buffer{}; }
 }

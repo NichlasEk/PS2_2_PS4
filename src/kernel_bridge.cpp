@@ -881,7 +881,13 @@ static void pump_window(PS2Runtime& runtime) {
         static FILE *ps4_fps_log = nullptr;
         if (!ps4_fps_log) ps4_fps_log = std::fopen("/data/gradius-v-fps.log", "w");
         if (ps4_fps_log) {
-            std::fprintf(ps4_fps_log, "fps=%.1f frames=%u ms=%lld\n", display_fps, fps_frames, (long long)fps_ms);
+            const auto& gsr = runtime.memory().gs();
+            std::fprintf(ps4_fps_log, "fps=%.1f frames=%u ms=%lld pm=%x d1=%x d2=%x gif=%llu\n",
+                         display_fps, fps_frames, (long long)fps_ms,
+                         (unsigned)(__atomic_load_n(&gsr.pmode, __ATOMIC_RELAXED) & 0xFFu),
+                         (unsigned)(__atomic_load_n(&gsr.dispfb1, __ATOMIC_RELAXED) & 0x1FFu),
+                         (unsigned)(__atomic_load_n(&gsr.dispfb2, __ATOMIC_RELAXED) & 0x1FFu),
+                         (unsigned long long)gfx::completedGifBatches());
             std::fflush(ps4_fps_log);
         }
         fps_frames = 0;
@@ -1116,13 +1122,17 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         std::atomic<bool> done{false};
         std::thread game_thread([&]() {
 #ifdef __ORBIS__
-            if (FILE *flag = std::fopen("/data/gradius-v-threaded-graphics", "rb")) {
+            bool serial_override = false;
+            if (FILE *flag = std::fopen("/data/gradius-v-serial-graphics", "rb")) {
                 std::fclose(flag);
+                serial_override = true;
+            }
+            if (!serial_override) {
                 try {
                     gfx::start();
-                    std::fprintf(stderr, "VIF1 graphics worker started\n");
+                    std::fprintf(stderr, "Multi-core VIF1+GS graphics workers started\n");
                 } catch (const std::system_error &e) {
-                    std::fprintf(stderr, "Graphics worker unavailable: %s\n", e.what());
+                    std::fprintf(stderr, "Graphics workers unavailable: %s\n", e.what());
                 }
             }
 #endif
