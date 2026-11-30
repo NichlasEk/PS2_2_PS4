@@ -492,7 +492,7 @@ s = s.replace("*(.data)", "*(.data .data.*)")
 Path(sys.argv[2]).write_text(s)
 PYLINK
 printf '%s\n' "${OBJS[@]}" > "$out/objs.rsp"
-ld.lld -m elf_x86_64 -pie --gc-sections --script "$out/link_ps4.x" --eh-frame-hdr \
+ld.lld -m elf_x86_64 -pie -z now --gc-sections --script "$out/link_ps4.x" --eh-frame-hdr \
     -L"$sdk/lib" "$sdk/lib/crt1.o" @"$out/objs.rsp" "$PWD/build/movie-decoder/libmpeg2.a" \
     --wrap=clock_gettime \
     --wrap=_ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm \
@@ -501,14 +501,17 @@ ld.lld -m elf_x86_64 -pie --gc-sections --script "$out/link_ps4.x" --eh-frame-hd
     -lc++ -lc++abi -lc -lkernel \
     -o "$out/gradius_v.elf"
 
-# Verify zero PT_TLS segments (shadPS4 loader requirement)
-if llvm-readelf -l "$out/gradius_v.elf" | grep -q "TLS"; then
-    echo "WARNING: PT_TLS segment found in gradius_v.elf!"
-    llvm-readelf -l "$out/gradius_v.elf" | grep -C 1 "TLS"
-fi
-
 "$sdk/bin/linux/create-fself" -in "$out/gradius_v.elf" -out "$out/gradius_v.oelf" \
     --eboot "$out/app0/eboot.bin" --paid 0x3800000000000011
+
+# Guard against OpenOrbis create-fself emitting duplicate overlapping PT_LOAD segments
+# (real PS4 kernel rejects overlapping PT_LOAD with "Cannot start the application").
+load_count=$(llvm-readelf -l "$out/gradius_v.oelf" | awk '$1 == "LOAD" { n++ } END { print n+0 }')
+if [[ "$load_count" -ne 2 ]]; then
+    echo "ERROR: gradius_v.oelf has $load_count PT_LOAD segments (expected 2)!" >&2
+    llvm-readelf -l "$out/gradius_v.oelf" | head -n 25 >&2
+    exit 1
+fi
 
 cp "$sdk/samples/graphics/sce_module/libc.prx" "$out/app0/sce_module/"
 cp "$PWD/build/kernel-image.bin" "$out/app0/kernel-image.bin"
