@@ -37,9 +37,10 @@ scanout_ct32_cs:
     s_and_b32 s19, s19, 0x7ff
     s_lshr_b32 s24, s23, 22
 
-    // sx = gx + originX, sy1 = gy + originY1
+    // sx = gx + originX, sy1 = min(gy + originY1, 447)
     v_add_i32 v4, vcc, s22, v14
     v_add_i32 v5, vcc, s18, v15
+    v_min_u32 v5, 447, v5
 
     // --- Sample CRT1 pixel at (sx, sy1) -> v10 ---
     v_lshrrev_b32 v6, 5, v5
@@ -64,8 +65,9 @@ scanout_ct32_cs:
     s_cmp_eq_u32 s24, 0
     s_cbranch_scc1 .Lsingle_crt
 
-    // --- Sample CRT2 pixel at (sx, sy2 = gy + originY2) -> v15 ---
+    // --- Sample CRT2 pixel at (sx, sy2 = min(gy + originY2, 447)) -> v15 ---
     v_add_i32 v5, vcc, s19, v15
+    v_min_u32 v5, 447, v5
     v_lshrrev_b32 v6, 5, v5
     v_mul_lo_u32 v6, v6, s21
     v_lshrrev_b32 v7, 6, v4

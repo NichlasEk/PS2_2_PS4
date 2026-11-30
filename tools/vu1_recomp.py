@@ -1063,7 +1063,7 @@ def gradius_program_images(kernel_image):
         (0x2d6c10, 0x200), (0x2d1a60, 0x240),
     ]
     for tail, checkpoints in [
-        (combat, {1, 7, 9, 10, 12, 15, 16, 18}),
+        (combat, {12, 15, 16, 18}),
         ([combat[i] for i in (2, 0, 3, 1, 4, 6, 7, 5)], {18}),
     ]:
         code = bytearray()

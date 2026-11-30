@@ -90,7 +90,7 @@ def emit_dispatch(profiles, limit):
     }
 """
     dispatch = """
-        if (native && !(m_state.pc & 7u) && m_state.pc / 8u < kMaxDecodedPairs)
+        if (false && native && !(m_state.pc & 7u) && m_state.pc / 8u < kMaxDecodedPairs)
             goto *program.entries[m_state.pc / 8u];
         goto interpret;
 bindOpcode:
