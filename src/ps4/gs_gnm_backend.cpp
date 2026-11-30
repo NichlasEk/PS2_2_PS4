@@ -7,10 +7,12 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstring>
+#include <deque>
 #include <mutex>
 #include <orbis/GnmDriver.h>
 #include <orbis/VideoOut.h>
 #include <orbis/libkernel.h>
+#include <thread>
 #include <vector>
 
 extern "C" int32_t sceGnmSubmitDone(void);
@@ -166,7 +168,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   static constexpr unsigned kFbCount = 3u;
   static constexpr size_t kFbStride =
       (kScreenW * kScreenH * 4 + kAlign - 1) & ~(kAlign - 1);
-  static constexpr unsigned kSceneSlots = 4u;
+  static constexpr unsigned kSceneSlots = 8u;
   static constexpr unsigned kDcbSlots = 16u;
   static constexpr size_t kDcbSlotBytes = 0x1000u; // 4 KiB per DCB slot
   static constexpr size_t kMovieBufBytes = 2u << 20; // 2 MiB for linear RGBA FMV
@@ -209,6 +211,23 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   };
   std::vector<GpuPrim> prims_;
   std::vector<std::array<uint32_t, 256>> clutPool_;
+  struct FlushJob {
+    std::vector<GpuPrim> prims;
+    std::vector<std::array<uint32_t, 256>> cluts;
+    uint8_t *scene = nullptr;
+    uint32_t *dcb = nullptr;
+    uint32_t fbp = 0;
+    uint32_t fbw = 10u;
+    uint32_t fpsm = GS_PSM_CT32;
+    uint32_t zbp = 0;
+    uint64_t order = 0;
+  };
+  std::mutex flushMutex_;
+  std::condition_variable flushCv_;
+  std::deque<FlushJob> flushQueue_;
+  std::vector<FlushJob> flushFreePool_;
+  bool flushStop_ = false;
+  std::thread flushThread_;
   BinScratch flushScratch_;
   std::vector<GpuPrim> presentPrims_;
   std::vector<std::array<uint32_t, 256>> presentCluts_;
@@ -395,6 +414,8 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     if (sceVideoOutRegisterBuffers(handle_, 0, buffers, kFbCount, &attr) != 0)
       return false;
 
+    flushStop_ = false;
+    flushThread_ = std::thread([this] { flushWorkerLoop(); });
     initialized_ = true;
     return true;
   }
@@ -495,42 +516,96 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     pm4.dispatchDirect(kTilesX, kTilesY, 1u);
   }
 
-  void flushRasterOnlyLocked() {
+  void flushWorkerLoop() {
+    while (true) {
+      FlushJob job;
+      {
+        std::unique_lock<std::mutex> flock(flushMutex_);
+        flushCv_.wait(flock, [&] { return flushStop_ || !flushQueue_.empty(); });
+        if (flushStop_ && flushQueue_.empty())
+          return;
+        job = std::move(flushQueue_.front());
+        flushQueue_.pop_front();
+        flushCv_.notify_all();
+      }
+      const bool ok = binScene(job.scene, job.prims, job.cluts, flushScratch_);
+      Pm4Builder pm4{job.dcb, 0};
+      if (ok) {
+        emitRasterDispatch(pm4, job.scene, job.fbp, job.fbw, job.fpsm, job.zbp);
+        pm4.computeBarrier();
+      }
+      {
+        std::unique_lock<std::mutex> slock(submitMutex_);
+        submitCv_.wait(slock, [&] { return completedSubmitOrder_ == job.order; });
+        if (ok) {
+          void *dcbAddrs[1] = {job.dcb};
+          uint32_t dcbSizes[1] = {pm4.count * 4u};
+          sceGnmFlushGarlic();
+          sceGnmSubmitCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr);
+          sceGnmSubmitDone();
+        }
+        ++completedSubmitOrder_;
+        slock.unlock();
+        submitCv_.notify_all();
+      }
+      job.prims.clear();
+      job.cluts.clear();
+      {
+        std::lock_guard<std::mutex> flock(flushMutex_);
+        if (flushFreePool_.size() < 4u)
+          flushFreePool_.push_back(std::move(job));
+      }
+    }
+  }
+
+  void waitPendingSubmitsLocked() {
+    const uint64_t target = nextSubmitOrder_;
+    std::unique_lock<std::mutex> slock(submitMutex_);
+    submitCv_.wait(slock, [&] { return completedSubmitOrder_ == target; });
+  }
+
+  void flushRasterOnlyLocked(bool sync = false) {
     if (!initialized_ || prims_.empty())
       return;
-    uint8_t *scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
-    if (!binScene(scene, prims_, clutPool_, flushScratch_)) {
-      prims_.clear();
-      clutPool_.clear();
-      lastClutGen_ = 0;
-      return;
-    }
-    const uint64_t myOrder = nextSubmitOrder_++;
-    uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
-    Pm4Builder pm4{dcb, 0};
-    emitRasterDispatch(pm4, scene, lastFbp_, lastFbw_, lastFpsm_, lastZbp_);
-    pm4.computeBarrier();
-
-    void *dcbAddrs[1] = {dcb};
-    uint32_t dcbSizes[1] = {pm4.count * 4u};
+    FlushJob job;
     {
-      std::unique_lock<std::mutex> slock(submitMutex_);
-      submitCv_.wait(slock, [&] { return completedSubmitOrder_ == myOrder; });
-      sceGnmFlushGarlic();
-      sceGnmSubmitCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr);
-      sceGnmSubmitDone();
-      ++completedSubmitOrder_;
-      slock.unlock();
-      submitCv_.notify_all();
+      std::unique_lock<std::mutex> flock(flushMutex_);
+      flushCv_.wait(flock, [&] { return flushQueue_.size() < 3u; });
+      if (!flushFreePool_.empty()) {
+        job = std::move(flushFreePool_.back());
+        flushFreePool_.pop_back();
+      }
     }
-
-    prims_.clear();
-    clutPool_.clear();
+    job.prims.clear();
+    job.prims.swap(prims_);
+    job.cluts.clear();
+    job.cluts.swap(clutPool_);
     lastClutGen_ = 0;
+    job.scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
+    job.dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
+    job.fbp = lastFbp_;
+    job.fbw = lastFbw_;
+    job.fpsm = lastFpsm_;
+    job.zbp = lastZbp_;
+    job.order = nextSubmitOrder_++;
+    {
+      std::lock_guard<std::mutex> flock(flushMutex_);
+      flushQueue_.push_back(std::move(job));
+    }
+    flushCv_.notify_all();
+    if (sync)
+      waitPendingSubmitsLocked();
   }
 
 public:
   ~GSPs4GnmBackend() override {
+    {
+      std::lock_guard<std::mutex> flock(flushMutex_);
+      flushStop_ = true;
+    }
+    flushCv_.notify_all();
+    if (flushThread_.joinable())
+      flushThread_.join();
     if (g_activeGnmBackend == this)
       g_activeGnmBackend = nullptr;
     if (handle_ >= 0)
@@ -553,6 +628,7 @@ public:
 
   void Reset() override {
     std::lock_guard<std::mutex> lock(mutex_);
+    waitPendingSubmitsLocked();
     prims_.clear();
     clutPool_.clear();
     lastClutGen_ = 0;
@@ -648,7 +724,9 @@ public:
     if (!initialized_)
       return;
     if (!prims_.empty() && cmd.direction == 2u)
-      flushRasterOnlyLocked();
+      flushRasterOnlyLocked(true);
+    else if (cmd.direction == 2u)
+      waitPendingSubmitsLocked();
     xfer_ = cmd;
     xferX_ = 0u;
     xferY_ = 0u;
@@ -977,7 +1055,8 @@ public:
   void Sync(GSSyncReason reason) override {
     if (reason == GSSyncReason::Reset) {
       std::lock_guard<std::mutex> lock(mutex_);
-      flushRasterOnlyLocked();
+      flushRasterOnlyLocked(true);
+      waitPendingSubmitsLocked();
     }
   }
 
