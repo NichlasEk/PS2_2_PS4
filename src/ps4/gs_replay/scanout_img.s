@@ -3,11 +3,12 @@
 scanout_ct32_cs:
     // User SGPRs (16):
     //   s[0:7]   = T# VideoOut 2D linear 1280x720 B8G8R8A8_UNORM framebuffer
-    //   s[8:11]  = V# PS2 VRAM (4 MiB)
+    //   s[8:11]  = V# PS2 VRAM (4 MiB) or linear RGBA movie buffer (when fbw == 0)
     //   s[12:15] = V# CT32 64x32 page offset LUT (2048 u32) + 4 params at byte offset 8192
-    //              [0]=basePtr (fbp*8192), [1]=fbw, [2]=originX, [3]=originY1|(originY2<<11)|(alp<<22)
+    //              CT32 mode (fbw != 0): [0]=basePtr (fbp*8192), [1]=fbw, [2]=originX, [3]=originY1|(originY2<<11)|(alp<<22)
+    //              RGBA mode (fbw == 0): [0]=scaleX_fp16, [1]=0, [2]=movieW, [3]=scaleY_fp16
     // System SGPRs:
-    //   s16 = tgid_x (0..79), s17 = tgid_y (0..55)
+    //   s16 = tgid_x (0..119), s17 = tgid_y (0..89)  -> 960x720 4:3 output centered at x=160
     // VGPRs:
     //   v0 = tid_x (0..7), v1 = tid_y (0..7)
 
@@ -15,13 +16,20 @@ scanout_ct32_cs:
     s_mov_b32 s24, 8192
     s_buffer_load_dwordx4 s[20:23], s[12:15], s24
     s_waitcnt lgkmcnt(0)
-    // s20 = basePtr, s21 = fbw, s22 = originX, s23 = originY1|(originY2<<11)|(alp<<22)
 
-    // gx = tgid_x * 8 + tid_x, gy = tgid_y * 8 + tid_y
+    // dx = tgid_x * 8 + tid_x (0..959), dy = tgid_y * 8 + tid_y (0..719)
     v_lshlrev_b32_e64 v2, 3, s16
     v_add_i32 v2, vcc, v2, v0
     v_lshlrev_b32_e64 v3, 3, s17
     v_add_i32 v3, vcc, v3, v1
+
+    // Map 960x720 -> 640x448: gx = (dx * 43691) >> 16, gy = (dy * 40778) >> 16
+    s_mov_b32 s25, 43691
+    v_mul_lo_u32 v14, v2, s25
+    v_lshrrev_b32 v14, 16, v14
+    s_mov_b32 s25, 40778
+    v_mul_lo_u32 v15, v3, s25
+    v_lshrrev_b32 v15, 16, v15
 
     // Unpack originY1 (s18), originY2 (s19), alp (s24)
     s_and_b32 s18, s23, 0x7ff
@@ -30,8 +38,8 @@ scanout_ct32_cs:
     s_lshr_b32 s24, s23, 22
 
     // sx = gx + originX, sy1 = gy + originY1
-    v_add_i32 v4, vcc, s22, v2
-    v_add_i32 v5, vcc, s18, v3
+    v_add_i32 v4, vcc, s22, v14
+    v_add_i32 v5, vcc, s18, v15
 
     // --- Sample CRT1 pixel at (sx, sy1) -> v10 ---
     v_lshrrev_b32 v6, 5, v5
@@ -57,7 +65,7 @@ scanout_ct32_cs:
     s_cbranch_scc1 .Lsingle_crt
 
     // --- Sample CRT2 pixel at (sx, sy2 = gy + originY2) -> v15 ---
-    v_add_i32 v5, vcc, s19, v3
+    v_add_i32 v5, vcc, s19, v15
     v_lshrrev_b32 v6, 5, v5
     v_mul_lo_u32 v6, v6, s21
     v_lshrrev_b32 v7, 6, v4
@@ -152,11 +160,10 @@ scanout_ct32_cs:
     v_mul_f32 v18, s25, v18
     v_mov_b32 v19, 1.0
 
-    // Destination image coords: (gx + 320, gy + 136)
-    s_mov_b32 s18, 320
+    // Destination image coords: (dx + 160, dy) -> 960x720 centered in 1280x720
+    s_mov_b32 s18, 160
     v_add_i32 v14, vcc, s18, v2
-    s_mov_b32 s19, 136
-    v_add_i32 v15, vcc, s19, v3
+    v_mov_b32 v15, v3
 
     image_store v[16:19], v[14:15], s[0:7] dmask:0xf unorm
     s_endpgm

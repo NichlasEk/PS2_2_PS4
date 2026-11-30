@@ -37,6 +37,12 @@ constexpr uint32_t kPrimsOff = 0x220000u;    // up to 8192 * 128 = 1 MB
 
 #include "gs_raster_bin.inc"
 #include "scanout_ct32_bin.inc"
+#if __has_include("scanout_rgba_bin.inc")
+#include "scanout_rgba_bin.inc"
+#define PS4_HAS_SCANOUT_RGBA 1
+#else
+#define PS4_HAS_SCANOUT_RGBA 0
+#endif
 
 struct GpuPrim {
   float fx0, fy0, fz0;
@@ -151,6 +157,9 @@ void writeShaderWithInfo(uint8_t *dst, const uint8_t *code, size_t codeSize,
   memcpy(dst + codeSize, &info, sizeof(info));
 }
 
+class GSPs4GnmBackend;
+GSPs4GnmBackend *g_activeGnmBackend = nullptr;
+
 class GSPs4GnmBackend final : public GSRasterBackend {
   static constexpr size_t kAlign = 0x200000;
   static constexpr size_t kFbStride =
@@ -158,8 +167,9 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   static constexpr unsigned kSceneSlots = 4u;
   static constexpr unsigned kDcbSlots = 16u;
   static constexpr size_t kDcbSlotBytes = 0x1000u; // 4 KiB per DCB slot
+  static constexpr size_t kMovieBufBytes = 2u << 20; // 2 MiB for linear RGBA FMV
   static constexpr size_t kTotalBytes =
-      2 * kFbStride + kVramSize + kLutsSize + kSceneSlots * kSceneSlotSize + kAlign;
+      2 * kFbStride + kVramSize + kLutsSize + kSceneSlots * kSceneSlotSize + kMovieBufBytes + kAlign;
 
   mutable std::mutex mutex_;
   int handle_ = -1;
@@ -168,8 +178,10 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   uint8_t *vramPtr_ = nullptr;
   uint8_t *lutsPtr_ = nullptr;
   uint8_t *sceneSlot_[kSceneSlots]{};
+  uint8_t *movieBuf_ = nullptr;
   uint8_t *rasterShaderMem_ = nullptr;
   uint8_t *scanoutShaderMem_ = nullptr;
+  uint8_t *scanoutRgbaShaderMem_ = nullptr;
   uint32_t *ct32ScanoutLut_ = nullptr;
   uint32_t *dcbSlot_[kDcbSlots]{};
   bool initialized_ = false;
@@ -271,10 +283,12 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     lutsPtr_ = vramPtr_ + kVramSize;
     for (unsigned i = 0; i < kSceneSlots; ++i)
       sceneSlot_[i] = lutsPtr_ + kLutsSize + i * kSceneSlotSize;
-    uint8_t *aux = lutsPtr_ + kLutsSize + kSceneSlots * kSceneSlotSize;
+    movieBuf_ = lutsPtr_ + kLutsSize + kSceneSlots * kSceneSlotSize;
+    uint8_t *aux = movieBuf_ + kMovieBufBytes;
 
     rasterShaderMem_ = aux;
     scanoutShaderMem_ = aux + 0x10000;
+    scanoutRgbaShaderMem_ = aux + 0x18000;
     ct32ScanoutLut_ = reinterpret_cast<uint32_t *>(aux + 0x20000);
     for (unsigned i = 0; i < kDcbSlots; ++i)
       dcbSlot_[i] = reinterpret_cast<uint32_t *>(aux + 0x30000 + i * kDcbSlotBytes);
@@ -347,6 +361,10 @@ class GSPs4GnmBackend final : public GSRasterBackend {
                         0x52415354u, 0x47535635u);
     writeShaderWithInfo(scanoutShaderMem_, kScanoutCt32Bin, sizeof(kScanoutCt32Bin),
                         0x43543332u, 0x5343414Eu);
+#if PS4_HAS_SCANOUT_RGBA
+    writeShaderWithInfo(scanoutRgbaShaderMem_, kScanoutRgbaBin, sizeof(kScanoutRgbaBin),
+                        0x52474241u, 0x4D4F5649u);
+#endif
 
     prims_.reserve(kMaxPrims);
     tileCounts_.resize(kNumTiles);
@@ -485,6 +503,8 @@ class GSPs4GnmBackend final : public GSRasterBackend {
 
 public:
   ~GSPs4GnmBackend() override {
+    if (g_activeGnmBackend == this)
+      g_activeGnmBackend = nullptr;
     if (handle_ >= 0)
       sceVideoOutClose(handle_);
     if (mapping_)
@@ -500,6 +520,7 @@ public:
     if (vram && vramSize > 0u) {
       memcpy(vramPtr_, vram, std::min<size_t>(vramSize, kVramSize));
     }
+    g_activeGnmBackend = this;
   }
 
   void Reset() override {
@@ -996,7 +1017,7 @@ public:
     makeBufferVSharp(sUser + 8, reinterpret_cast<uint64_t>(vramPtr_), kVramSize);
     makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(ct32ScanoutLut_), 2064u * 4u);
     pm4.setShRegCompute(0x240u, sUser, 16);
-    pm4.dispatchDirect(kTilesX, kTilesY, 1u);
+    pm4.dispatchDirect(120u, 90u, 1u);
     pm4.prepareFlip();
 
     void *dcbAddrs[1] = {dcb};
@@ -1029,6 +1050,69 @@ public:
       sceKernelUsleep(200);
     }
     return out;
+  }
+
+  bool presentMovieRgba(const uint8_t *rgba, uint32_t width, uint32_t height) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    if (!initialized_ || !rgba || !width || !height)
+      return false;
+    const size_t bytes = size_t(width) * size_t(height) * 4u;
+    if (bytes > kMovieBufBytes)
+      return false;
+
+    const uint32_t seq = ++flipSequence_;
+    const unsigned fbSlot = (seq - 1u) % 2u;
+    memcpy(movieBuf_, rgba, bytes);
+
+    uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
+    Pm4Builder pm4{dcb, 0};
+
+    const uint64_t scanAddr = reinterpret_cast<uint64_t>(scanoutRgbaShaderMem_);
+    uint32_t sPgm[2] = {static_cast<uint32_t>(scanAddr >> 8),
+                        static_cast<uint32_t>(scanAddr >> 40)};
+    pm4.setShRegCompute(0x20Cu, sPgm, 2);
+    uint32_t sRsrc[2] = {
+        (5u << 0) | (4u << 6),
+        (16u << 1) | (1u << 7) | (1u << 8) | (1u << 11),
+    };
+    pm4.setShRegCompute(0x212u, sRsrc, 2);
+    pm4.setShRegCompute1(0x215u, 0u);
+    uint32_t threads[3] = {8u, 8u, 1u};
+    pm4.setShRegCompute(0x207u, threads, 3);
+
+    const uint64_t fbAddr =
+        reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);
+    ct32ScanoutLut_[2048u] = (width << 16u) / 960u;
+    ct32ScanoutLut_[2049u] = 0u;
+    ct32ScanoutLut_[2050u] = width;
+    ct32ScanoutLut_[2051u] = (height << 16u) / 720u;
+
+    uint32_t sUser[16];
+    makeDisplayTSharp(sUser + 0, fbAddr, kScreenW, kScreenH);
+    makeBufferVSharp(sUser + 8, reinterpret_cast<uint64_t>(movieBuf_), bytes);
+    makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(ct32ScanoutLut_), 2064u * 4u);
+    pm4.setShRegCompute(0x240u, sUser, 16);
+    pm4.dispatchDirect(120u, 90u, 1u);
+    pm4.prepareFlip();
+
+    void *dcbAddrs[1] = {dcb};
+    uint32_t dcbSizes[1] = {pm4.count * 4u};
+    sceGnmFlushGarlic();
+    if (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
+                                          handle_, fbSlot, 1, seq) < 0)
+      return false;
+    sceGnmSubmitDone();
+
+    const int videoHandle = handle_;
+    lock.unlock();
+
+    for (unsigned i = 0; i < 15000; ++i) {
+      OrbisVideoOutFlipStatus st{};
+      if (sceVideoOutGetFlipStatus(videoHandle, &st) == 0 && st.flipArg == seq)
+        return true;
+      sceKernelUsleep(200);
+    }
+    return true;
   }
 
   uint32_t ConsumeLocalToHostBytes(uint8_t *, uint32_t) override { return 0u; }
@@ -1071,4 +1155,8 @@ public:
 
 std::unique_ptr<GSRasterBackend> createPs4GnmBackend() {
   return std::make_unique<GSPs4GnmBackend>();
+}
+
+bool ps4GnmPresentMovieRgba(const uint8_t *rgba, uint32_t width, uint32_t height) {
+  return g_activeGnmBackend ? g_activeGnmBackend->presentMovieRgba(rgba, width, height) : false;
 }

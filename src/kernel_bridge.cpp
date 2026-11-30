@@ -342,15 +342,21 @@ bool gradius_disc_lookup(std::string_view path, uint8_t (&record)[32]) {
         std::memcpy(record, &entry.sector, 4);
         std::memcpy(record + 4, &entry.size, 4);
         std::memcpy(record + 8, leaf.data(), std::min<size_t>(16, leaf.size()));
-        fprintf(stderr, "CD search %.*s lsn=%u size=%u\n", (int)leaf.size(), leaf.data(), entry.sector, entry.size);
+        if (!quiet_mode()) fprintf(stderr, "CD search %.*s lsn=%u size=%u\n", (int)leaf.size(), leaf.data(), entry.sector, entry.size);
         return true;
     } catch (const std::runtime_error&) {
         return false;
     }
 }
 bool gradius_disc_read(uint32_t lsn, uint32_t count, uint8_t *data) {
-    for (uint32_t i = 0; i < count; ++i)
-        if (!read_disc_sector(lsn + i, data + size_t(i) * 2048)) return false;
+    if (disc_stride == 2048u && disc_offset == 0u && disc_image && count > 0u) {
+        if (fseeko(disc_image, (off_t)lsn * 2048, SEEK_SET) != 0 ||
+            fread(data, 2048, count, disc_image) != count)
+            return false;
+    } else {
+        for (uint32_t i = 0; i < count; ++i)
+            if (!read_disc_sector(lsn + i, data + size_t(i) * 2048)) return false;
+    }
     if (!quiet_mode()) fprintf(stderr, "CD read lsn=%u sectors=%u\n", lsn, count);
     return true;
 }
@@ -413,7 +419,7 @@ static void deliver_iop_command(PS2Runtime& runtime) {
     const auto& packet = incoming_sif.front();
     std::memcpy(guest_ram() + receive, packet.data(), packet.size());
     incoming_sif.pop_front();
-    fprintf(stderr, "SIF inbox delivered at %08x\n", receive);
+    if (!quiet_mode()) fprintf(stderr, "SIF inbox delivered at %08x\n", receive);
     runtime.eeScheduler().dispatchIrq(true, 5);
 }
 extern "C" bool __real__ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm(
@@ -424,7 +430,7 @@ extern "C" bool __wrap__ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm(
         receive > (32u << 20) - 112)
         return __real__ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm(ram, runtime, id, data, size);
     const auto *bytes = static_cast<const uint8_t *>(data);
-    fprintf(stderr, "IOP sends SIF command %08x bytes=%zu\n", id, size);
+    if (!quiet_mode()) fprintf(stderr, "IOP sends SIF command %08x bytes=%zu\n", id, size);
     incoming_sif.emplace_back(bytes, bytes + size);
     deliver_iop_command(*runtime);
     return true;
@@ -754,7 +760,17 @@ static void pump_window(PS2Runtime& runtime) {
     }
 #ifdef __ORBIS__
     if (new_frame) {
-        runtime.gs().latchHostPresentationFrame();
+        bool presented_movie = false;
+        if (movie_gif) {
+            std::lock_guard lock(movie_frame_mutex);
+            if (movie_width && movie_height &&
+                movie_rgba.size() == size_t(movie_width) * movie_height * 4) {
+                presented_movie = ps4GnmPresentMovieRgba(movie_rgba.data(), movie_width, movie_height);
+            }
+        }
+        if (!presented_movie) {
+            runtime.gs().latchHostPresentationFrame();
+        }
         ++fps_frames;
     } else {
         std::this_thread::sleep_for(std::chrono::milliseconds(1));

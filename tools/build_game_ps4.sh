@@ -57,16 +57,32 @@ vals = ", ".join(f"0x{b:02x}" for b in data)
 Path(sys.argv[2]).write_text(f"static const uint8_t kScanoutCt32Bin[{len(data)}] = {{{vals}}};\n")
 PYSH
 
-# 2. Generate patched VU1 unity build + PS4-patched GS CPU backend
+llvm-mc -arch=amdgcn -mcpu=bonaire -filetype=obj src/ps4/gs_replay/scanout_rgba.s -o "$out/scanout_rgba.o"
+llvm-objcopy -O binary --only-section=.text "$out/scanout_rgba.o" "$out/scanout_rgba.bin"
+python3 - "$out/scanout_rgba.bin" "$out/include/scanout_rgba_bin.inc" <<'PYSH2'
+from pathlib import Path
+import sys
+data = Path(sys.argv[1]).read_bytes()
+vals = ", ".join(f"0x{b:02x}" for b in data)
+Path(sys.argv[2]).write_text(f"static const uint8_t kScanoutRgbaBin[{len(data)}] = {{{vals}}};\n")
+PYSH2
+
+# 2. Generate patched VU1 unity build (with static native VU1 when profile is available) + PS4-patched GS CPU backend
 patch --silent --output "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu/ps2_vu1_core.cpp" tools/vu1_core_fast.patch
-cat > "$out/gen/GradiusVu1Unity.cpp" <<EOF
+VU_PROFILE="${GRADIUS_VU_PROFILE:-$PWD/build/native/stage.profile}"
+if [[ -f "$PWD/tools/vu_native.py" && -f "$VU_PROFILE" ]]; then
+    echo "Generating native VU1 from profile: $VU_PROFILE"
+    python3 "$PWD/tools/vu_native.py" "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu" "$out/gen/GradiusVu1Unity.cpp" --profile "$VU_PROFILE"
+else
+    cat > "$out/gen/GradiusVu1Unity.cpp" <<EOF
 #include "$out/gen/GradiusVu1Core.cpp"
 #include "$rt/src/lib/vu/ps2_vu1_upper.cpp"
 #include "$rt/src/lib/vu/ps2_vu1_lower.cpp"
 EOF
+fi
 patch --silent --output "$out/gen/GradiusGsCpuBackend.cpp" "$rt/src/lib/gs/gs_cpu_backend.cpp" tools/gs_cpu.patch
 # OpenOrbis libc++ condition_variable::wait_until throws on FreeBSD ETIMEDOUT (60).
-# Replace the two timed waits in EeScheduler with a clean unlock/usleep/relock poll.
+# Replace the two timed waits in EeScheduler with a low-latency unlock/sleep/relock poll.
 python3 - "$rt_build/GradiusEeScheduler.cpp" "$out/gen/GradiusEeScheduler.cpp" <<'PYES'
 import sys
 from pathlib import Path
@@ -79,8 +95,8 @@ new1 = """                while (m_events.empty() && !m_stopRequested.load(std::
                     if (cur >= pacingDeadline) break;
                     auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(pacingDeadline - cur).count();
                     lock.unlock();
-                    if (remUs > 100)
-                        std::this_thread::sleep_for(std::chrono::microseconds(100));
+                    if (remUs > 25)
+                        std::this_thread::sleep_for(std::chrono::microseconds(25));
                     else
                         std::this_thread::yield();
                     lock.lock();
@@ -94,8 +110,8 @@ new2 = """    bool signaled = !m_events.empty() || m_stopRequested.load(std::mem
         if (cur >= hostDeadline) break;
         auto remUs = std::chrono::duration_cast<std::chrono::microseconds>(hostDeadline - cur).count();
         lock.unlock();
-        if (remUs > 100)
-            std::this_thread::sleep_for(std::chrono::microseconds(100));
+        if (remUs > 25)
+            std::this_thread::sleep_for(std::chrono::microseconds(25));
         else
             std::this_thread::yield();
         lock.lock();
@@ -108,7 +124,7 @@ PYES
 
 # 3. Compile all sources in parallel using OpenOrbis clang/clang++
 PS4_COMMON="--target=x86_64-pc-freebsd12-elf --sysroot=$sdk -D_GNU_SOURCE -D__ORBIS__ -fPIC -O3 -march=btver2 -ffp-contract=off -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections"
-PS4_CXX="$PS4_COMMON -std=c++20 -nostdinc++ -isystem $sdk/include/c++/v1 -isystem $sdk/include -include $PWD/src/ps4/include/ps4_cxx20_compat.h -DPS2X_ENABLE_IOP_RPC_TRACE=0 -DPS2X_HAS_FFMPEG=0 -DPS2_RUNTIME_LOGS=1"
+PS4_CXX="$PS4_COMMON -std=c++20 -nostdinc++ -isystem $sdk/include/c++/v1 -isystem $sdk/include -include $PWD/src/ps4/include/ps4_cxx20_compat.h -DPS2X_ENABLE_IOP_RPC_TRACE=0 -DPS2X_HAS_FFMPEG=0 -DPS2_RUNTIME_LOGS=0"
 PS4_C="$PS4_COMMON -std=c11 -isystem $sdk/include"
 
 IOP_INC="-I$iop/include -I$iop/src -I$iop/src/emulator -I$iop/src/emulator/imports -I$iop/src/emulator/core"
