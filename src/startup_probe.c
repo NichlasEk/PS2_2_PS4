@@ -258,6 +258,12 @@ static unsigned worker_init(void) {
 #include "worker_init.inc"
 }
 static unsigned translated_block(unsigned pc, unsigned *syscall_pc, unsigned *unknown_pc) {
+#ifdef __ORBIS__
+    if (pc == 0x3cf430 && r[31].low == 0x3ce810) {
+        extern int play_native_guest_movie(void);
+        if (play_native_guest_movie()) return (unsigned)r[31].low;
+    }
+#endif
     if (pc == 0x1196a4 && r[4].low <= RAM_SIZE && r[6].low <= RAM_SIZE - r[4].low)
         return guest_memset();
     switch (pc >> 14) {

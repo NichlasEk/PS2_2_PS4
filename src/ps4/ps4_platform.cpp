@@ -1,4 +1,5 @@
 #include "raylib.h"
+#include "movie_player.h"
 
 #include <atomic>
 #include <cstdint>
@@ -99,10 +100,12 @@ void *audioThreadProc(void *) {
   alignas(16) int16_t pcm[kAudioGrain * 2u];
   while (g_audioRunning.load(std::memory_order_acquire)) {
     AudioCallback cb = g_audioCb.load(std::memory_order_acquire);
-    if (cb) {
-      cb(pcm, kAudioGrain);
-    } else {
-      std::memset(pcm, 0, sizeof(pcm));
+    if (!readOpeningMovieAudio(pcm, kAudioGrain)) {
+      if (cb) {
+        cb(pcm, kAudioGrain);
+      } else {
+        std::memset(pcm, 0, sizeof(pcm));
+      }
     }
     if (g_audioPort >= 0) {
       sceAudioOutOutput(g_audioPort, pcm);

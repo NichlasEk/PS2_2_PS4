@@ -8,6 +8,7 @@
 #endif
 #ifdef __ORBIS__
 #include "ps4/gs_gnm_backend.h"
+#include "ps4/movie_player.h"
 #endif
 #include <raylib.h>
 #include <atomic>
@@ -354,6 +355,54 @@ bool gradius_disc_lookup(std::string_view path, uint8_t (&record)[32]) {
         return false;
     }
 }
+#ifdef __ORBIS__
+bool openingMovieStartPressed() {
+    return (gradius_pad_state.load(std::memory_order_acquire) & 8) == 0;
+}
+
+void publishOpeningMovieFrame(std::vector<uint8_t>& rgba) {
+    std::lock_guard lock(movie_frame_mutex);
+    movie_width = 640;
+    movie_height = 448;
+    movie_rgba.swap(rgba);
+    presented_movie_gif.fetch_add(1, std::memory_order_release);
+}
+
+extern "C" int play_native_guest_movie() {
+    // The caller passes this same guest filename to its CD open routine.
+    const unsigned addr = little_word(guest_ram() + 0x4bb640);
+    if (addr >= (32u << 20)) return 0;
+    const char* name = reinterpret_cast<const char*>(guest_ram()+addr);
+    const size_t bound = std::min<size_t>(256, (32u << 20)-addr);
+    const size_t length = strnlen(name, bound);
+    if (length == bound) return 0;
+    std::string_view path(name,length);
+    if (!path.ends_with("MOVIE0.PSS") && !path.ends_with("MOVIE0.PSS;1")) return 0;
+    if (const char* renderer = std::getenv("GRADIUS_GS"); renderer && std::strcmp(renderer,"gnm")) return 0;
+    if (const char* skip = std::getenv("GRADIUS_SKIP_MOVIES"); skip && *skip && *skip != '0') return 0;
+
+    uint8_t record[32]{};
+    if (!gradius_disc_lookup(path, record)) return 0;
+    const unsigned size = little_word(record+4);
+    if (!size || size > (128u<<20)) return 0;
+    auto sector = little_word(record);
+    if (fseeko(disc_image, off_t(sector)*disc_stride, SEEK_SET)) return 0;
+    std::vector<uint8_t> stream(size);
+    std::vector<uint8_t> chunk(128*disc_stride);
+    for (size_t pos=0; pos<size;) {
+        const size_t sectors = std::min<size_t>(128, (size-pos+2047)/2048);
+        if (fread(chunk.data(), disc_stride, sectors, disc_image) != sectors) return 0;
+        for (size_t i=0; i<sectors; ++i) {
+            size_t n = std::min<size_t>(2048,size-pos);
+            std::memcpy(stream.data()+pos,chunk.data()+i*disc_stride+disc_offset,n);
+            pos += n;
+        }
+    }
+    bool played = playOpeningMovie(stream);
+    presented_movie_gif.store(0, std::memory_order_release);
+    return played;
+}
+#endif
 bool gradius_disc_read(uint32_t lsn, uint32_t count, uint8_t *data) {
     if (disc_stride == 2048u && disc_offset == 0u && disc_image && count > 0u) {
         if (fseeko(disc_image, (off_t)lsn * 2048, SEEK_SET) != 0 ||

@@ -195,6 +195,9 @@ assert "g_gifBufPool" in s
 Path(sys.argv[2]).write_text(s)
 PYGIF
 
+bash tools/build_movie_decoder.sh
+cp build/movie-decoder/libmpeg2-0.5.1/COPYING "$out/app0/libmpeg2-COPYING"
+
 # 3. Compile all sources in parallel using OpenOrbis clang/clang++
 PS4_COMMON="--target=x86_64-pc-freebsd12-elf --sysroot=$sdk -D_GNU_SOURCE -D__ORBIS__ -fPIC -O3 -march=btver2 -ffp-contract=off -fno-math-errno -fno-trapping-math -ffunction-sections -fdata-sections"
 PS4_CXX="$PS4_COMMON -std=c++20 -nostdinc++ -isystem $sdk/include/c++/v1 -isystem $sdk/include -include $PWD/src/ps4/include/ps4_cxx20_compat.h -DPS2X_ENABLE_IOP_RPC_TRACE=0 -DPS2X_HAS_FFMPEG=0 -DPS2_RUNTIME_LOGS=0"
@@ -202,7 +205,7 @@ PS4_C="$PS4_COMMON -std=c11 -isystem $sdk/include"
 
 IOP_INC="-I$iop/include -I$iop/src -I$iop/src/emulator -I$iop/src/emulator/imports -I$iop/src/emulator/core"
 RT_INC="-I$PWD/src/ps4/include -I$PWD/src -I$out/include -I$rt/include -I$rt/src/lib/Kernel -I$rt/src/lib -I$rt/src/lib/vu -I$rt/src/lib/gs -I$iop/include"
-GAME_INC="$RT_INC -I$PWD/build"
+GAME_INC="$RT_INC -I$PWD/build -I$PWD/build/movie-decoder/libmpeg2-0.5.1/include"
 
 # Build compile command list for xargs -P
 JOBS="$out/compile_jobs.txt"
@@ -321,6 +324,7 @@ done
 GAME_CXX_SRCS=(
     "$PWD/src/ps4/gs_gnm_backend.cpp"
     "$PWD/src/ps4/ps4_platform.cpp"
+    "$PWD/src/ps4/movie_player.cpp"
     "$PWD/src/kernel_bridge.cpp"
     "$PWD/external/PS2Recomp/ps2xTest/src/test_function_table.cpp"
 )
@@ -364,7 +368,7 @@ Path(sys.argv[2]).write_text(s)
 PYLINK
 printf '%s\n' "${OBJS[@]}" > "$out/objs.rsp"
 ld.lld -m elf_x86_64 -pie --gc-sections --script "$out/link_ps4.x" --eh-frame-hdr \
-    -L"$sdk/lib" "$sdk/lib/crt1.o" @"$out/objs.rsp" \
+    -L"$sdk/lib" "$sdk/lib/crt1.o" @"$out/objs.rsp" "$PWD/build/movie-decoder/libmpeg2.a" \
     --wrap=clock_gettime \
     --wrap=_ZN9ps2_stubs18dispatchSifCommandEPhP10PS2RuntimejPKvm \
     --wrap=_ZN10PS2Runtime25reserveAsyncCallbackStackEjj \
