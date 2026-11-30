@@ -420,6 +420,8 @@ def emit_upper_sse(p, indent: str):
         elif op == 0x2B: expr = f'_mm_max_ps({load_fs()}, {load_ft()})'
         elif op == 0x2C: expr = f'_mm_sub_ps({load_fs()}, {load_ft()})'
         elif op == 0x2D: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_ft()}))'
+        elif op == 0x2E:  # OPMSUB: acc - (fs.yzx * ft.zxy)
+            expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps(_mm_shuffle_ps({load_fs()}, {load_fs()}, _MM_SHUFFLE(3,0,2,1)), _mm_shuffle_ps({load_ft()}, {load_ft()}, _MM_SHUFFLE(3,1,0,2))))'
         elif op == 0x2F: expr = f'_mm_min_ps({load_fs()}, {load_ft()})'
     else:
         spec = (hi & 3) | ((hi >> 4) & 0x7C)
@@ -428,12 +430,30 @@ def emit_upper_sse(p, indent: str):
         elif 0x04 <= spec <= 0x07: expr = f'_mm_sub_ps({load_fs()}, {bcast_ft()})'
         elif 0x08 <= spec <= 0x0B: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {bcast_ft()}))'
         elif 0x0C <= spec <= 0x0F: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {bcast_ft()}))'
+        elif spec == 0x10:
+            to_acc = False; expr = f'_mm_cvtepi32_ps(_mm_castps_si128({load_fs()}))'
+        elif spec == 0x11:
+            to_acc = False; expr = f'_mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128({load_fs()})), _mm_set1_ps(1.0f / 16.0f))'
+        elif spec == 0x12:
+            to_acc = False; expr = f'_mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128({load_fs()})), _mm_set1_ps(1.0f / 4096.0f))'
+        elif spec == 0x13:
+            to_acc = False; expr = f'_mm_mul_ps(_mm_cvtepi32_ps(_mm_castps_si128({load_fs()})), _mm_set1_ps(1.0f / 32768.0f))'
+        elif spec == 0x14:
+            to_acc = False; expr = f'_mm_castsi128_ps(_mm_cvttps_epi32({load_fs()}))'
+        elif spec == 0x15:
+            to_acc = False; expr = f'_mm_castsi128_ps(_mm_cvttps_epi32(_mm_mul_ps({load_fs()}, _mm_set1_ps(16.0f))))'
+        elif spec == 0x16:
+            to_acc = False; expr = f'_mm_castsi128_ps(_mm_cvttps_epi32(_mm_mul_ps({load_fs()}, _mm_set1_ps(4096.0f))))'
+        elif spec == 0x17:
+            to_acc = False; expr = f'_mm_castsi128_ps(_mm_cvttps_epi32(_mm_mul_ps({load_fs()}, _mm_set1_ps(32768.0f))))'
         elif 0x18 <= spec <= 0x1B: expr = f'_mm_mul_ps({load_fs()}, {bcast_ft()})'
         elif spec == 0x1C: expr = f'_mm_mul_ps({load_fs()}, {load_q()})'
         elif spec == 0x1D:
             to_acc = False
             expr = f'_mm_andnot_ps(_mm_set1_ps(-0.0f), {load_fs()})'
         elif spec == 0x1E: expr = f'_mm_mul_ps({load_fs()}, {load_i()})'
+        elif spec == 0x1F:  # CLIP inline
+            return [f'{indent}execClipInline(vf[{fs}], vf[{ft}][3]);'], [], False
         elif spec == 0x20: expr = f'_mm_add_ps({load_fs()}, {load_q()})'
         elif spec == 0x21: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
         elif spec == 0x22: expr = f'_mm_add_ps({load_fs()}, {load_i()})'
@@ -447,6 +467,8 @@ def emit_upper_sse(p, indent: str):
         elif spec == 0x2A: expr = f'_mm_mul_ps({load_fs()}, {load_ft()})'
         elif spec == 0x2C: expr = f'_mm_sub_ps({load_fs()}, {load_ft()})'
         elif spec == 0x2D: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_ft()}))'
+        elif spec == 0x2E:  # OPMULA: acc = fs.yzx * ft.zxy
+            expr = f'_mm_mul_ps(_mm_shuffle_ps({load_fs()}, {load_fs()}, _MM_SHUFFLE(3,0,2,1)), _mm_shuffle_ps({load_ft()}, {load_ft()}, _MM_SHUFFLE(3,1,0,2)))'
 
     if expr is None:
         # Rare upper op (CLIP, ITOF*, FTOI*, OPMULA, OPMSUB) -> exact execUpper
@@ -618,6 +640,8 @@ def emit_lower_inline(p, indent: str):
                 lines.append(f'{indent}  {emit_sse_store("reinterpret_cast<float *>(vuData + addr)", f"_mm_loadu_ps(vf[{fs}])", dest)}')
                 lines.append(f'{indent}}}')
                 return lines
+            if spec == 0x3B:  # WAITQ (stall already emitted in emit_pair_body)
+                return []
             if spec == 0x3C:  # MTIR
                 fsf = (lo >> 21) & 3
                 if vit == 0:
@@ -657,6 +681,8 @@ def emit_lower_inline(p, indent: str):
                 return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.top & 0x3FFu);'] if vit else []
             if spec == 0x69:  # XITOP
                 return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.itop & 0x3FFu);'] if vit else []
+            if spec == 0x6C:  # XGKICK
+                return [f'{indent}startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}])));']
 
     # Fallback to execLower for DIV/SQRT/RSQRT/WAITQ/XGKICK/EFU/R*/etc.
     lines = [f'{indent}m_state.pc = {p["slot"] * 8}u;']
@@ -719,7 +745,9 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('        uint32_t executed = 0u;')
     out.append('        uint32_t targetSlot = m_state.pc >> 3;')
     out.append('        auto advanceSlow = [&]() __attribute__((noinline)) {')
-    out.append('            commitReadyPipelines();')
+    out.append('            uint32_t dw; std::memcpy(&dw, masks.due.data(), 4u);')
+    out.append('            if (__builtin_expect((dw | masks.efu | masks.vi | static_cast<uint32_t>(m_fdiv.valid)) != 0u, 0))')
+    out.append('                commitReadyPipelines();')
     out.append('            if (m_xgkick.active) progressXgkick();')
     out.append('        };')
     out.append('        auto stallUntil = [&](uint64_t readyCycle) __attribute__((noinline)) {')
@@ -740,6 +768,18 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('                commitReadyPipelines();')
     out.append('                if (m_xgkick.active) progressXgkick();')
     out.append('            }')
+    out.append('        };')
+    out.append('        auto execClipInline = [&](const float *v, float w) __attribute__((always_inline)) {')
+    out.append('            uint32_t wb; std::memcpy(&wb, &w, 4u);')
+    out.append('            const int32_t lim = (wb & 0x7F800000u) ? static_cast<int32_t>(wb & 0x7FFFFFFFu) : 0x007FFFFF;')
+    out.append('            auto ex = [lim](float f, uint32_t sm) __attribute__((always_inline)) {')
+    out.append('                uint32_t b; std::memcpy(&b, &f, 4u); b ^= sm;')
+    out.append('                return static_cast<int32_t>(b) > lim;')
+    out.append('            };')
+    out.append('            uint32_t fl = (ex(v[0], 0u) ? 1u : 0u) | (ex(v[0], 0x80000000u) ? 2u : 0u) |')
+    out.append('                          (ex(v[1], 0u) ? 4u : 0u) | (ex(v[1], 0x80000000u) ? 8u : 0u) |')
+    out.append('                          (ex(v[2], 0u) ? 16u : 0u) | (ex(v[2], 0x80000000u) ? 32u : 0u);')
+    out.append('            queueClip(fl);')
     out.append('        };')
     out.append('        auto stallXgkick = [&]() __attribute__((noinline)) {')
     out.append('            while (m_xgkick.active) {')
@@ -893,10 +933,12 @@ def generate_snippet(captures):
     programs = {}
     for cap_path in captures:
         raw = Path(cap_path).read_bytes()
-        n_samples = len(raw) // SAMPLE_SIZE
-        for i in range(n_samples):
-            off = i * SAMPLE_SIZE + CODE_OFF
-            code = raw[off : off + 16384]
+        if len(raw) == 16384:
+            code_list = [raw]
+        else:
+            n_samples = len(raw) // SAMPLE_SIZE
+            code_list = [raw[i * SAMPLE_SIZE + CODE_OFF : i * SAMPLE_SIZE + CODE_OFF + 16384] for i in range(n_samples)]
+        for code in code_list:
             # Hash only up to the last non-zero instruction pair so leftover
             # bytes from earlier scenes in upper VU1 code memory still match!
             last_nz = 0
@@ -934,6 +976,14 @@ def generate_snippet(captures):
             prev_b = active_bytes
         parts.append(f'            if (h == 0x{h:016x}ull) match = {idx};')
     parts.append('            s_rcOwner = this; s_rcRev = rcRev; s_rcMatch = match;')
+    parts.append('            if (match == 0) {')
+    parts.append('                if (FILE *flag = std::fopen("/data/dump_vu1_miss", "rb")) {')
+    parts.append('                    std::fclose(flag);')
+    parts.append('                    char path[128];')
+    parts.append('                    std::snprintf(path, sizeof(path), "/data/vu1_miss_%llu.vu1", (unsigned long long)rcRev);')
+    parts.append('                    if (FILE *out = std::fopen(path, "wb")) { std::fwrite(vuCode, 1, 16384u, out); std::fclose(out); }')
+    parts.append('                }')
+    parts.append('            }')
     parts.append('        }')
     parts.append('        bool rcHandled = false;')
     parts.append('        switch (s_rcMatch) {')

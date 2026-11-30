@@ -78,7 +78,7 @@ if [[ -f "$VU_PROFILE" ]]; then
     profile_args=(--profile "$VU_PROFILE")
     # Each additional argument is an independent local scene capture.
     for capture in "${@:2}"; do profile_args+=(--profile "$capture"); done
-    for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin"; do
+    for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin" "$PWD"/build/native/vu1_miss_*.vu1; do
         if [[ -f "$rc_cap" ]]; then
             profile_args+=(--recomp-capture "$rc_cap")
         fi
