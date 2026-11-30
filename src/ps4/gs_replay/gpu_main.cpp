@@ -48,14 +48,14 @@ struct GpuPrim {
   uint32_t fogAndFlags;
   float invDen;
   uint32_t texInfo;
-  uint32_t clutIndex;
+  uint32_t clutAndPsm;
   uint32_t testReg;
   uint32_t alphaReg;
   uint32_t fogCol;
   uint32_t sc0;
   uint32_t sc1;
-  uint32_t pad0;
-  uint32_t pad1;
+  uint32_t fbmsk;
+  uint32_t clampReg;
 };
 static_assert(sizeof(GpuPrim) == 128);
 
@@ -172,7 +172,53 @@ class Ps4GpuGs {
   uint64_t lastClutKey = 0;
   uint32_t lastFbp = 0;
   uint32_t lastFbw = 10;
+  uint32_t lastFpsm = GS_PSM_CT32;
   uint32_t lastZbp = 0;
+
+  // Active Host->Local / Local->Local transfer state
+  GSTransferCommand xfer{};
+  uint32_t xferX = 0;
+  uint32_t xferY = 0;
+  bool xferActive = false;
+
+  static uint32_t encodeFpsm(uint32_t psm) {
+    if (psm == GS_PSM_CT24) return 1u;
+    if (psm == GS_PSM_CT16) return 2u;
+    if (psm == GS_PSM_CT16S) return 3u;
+    return 0u; // CT32
+  }
+
+  static void writeVramPixel(uint8_t *vram, uint32_t psm, uint32_t bp, uint32_t bw,
+                             uint32_t x, uint32_t y, uint32_t val) {
+    switch (psm & 0x3Fu) {
+    case GS_PSM_CT32: GSMem::WriteCT32(vram, bp, bw, x, y, val); break;
+    case GS_PSM_CT24: GSMem::WriteCT24(vram, bp, bw, x, y, val); break;
+    case GS_PSM_CT16: GSMem::WriteCT16(vram, bp, bw, x, y, val); break;
+    case GS_PSM_CT16S: GSMem::WriteCT16S(vram, bp, bw, x, y, val); break;
+    case GS_PSM_T8: GSMem::WriteP8(vram, bp, bw, x, y, val); break;
+    case GS_PSM_T4: GSMem::WriteP4(vram, bp, bw, x, y, val); break;
+    case GS_PSM_T8H: GSMem::WriteP8H(vram, bp, bw, x, y, val); break;
+    case GS_PSM_T4HL: GSMem::WriteP4HL(vram, bp, bw, x, y, val); break;
+    case GS_PSM_T4HH: GSMem::WriteP4HH(vram, bp, bw, x, y, val); break;
+    default: break;
+    }
+  }
+
+  static uint32_t readVramPixel(uint8_t *vram, uint32_t psm, uint32_t bp, uint32_t bw,
+                                uint32_t x, uint32_t y) {
+    switch (psm & 0x3Fu) {
+    case GS_PSM_CT32: return GSMem::ReadCT32(vram, bp, bw, x, y);
+    case GS_PSM_CT24: return GSMem::ReadCT24(vram, bp, bw, x, y);
+    case GS_PSM_CT16: return GSMem::ReadCT16(vram, bp, bw, x, y);
+    case GS_PSM_CT16S: return GSMem::ReadCT16S(vram, bp, bw, x, y);
+    case GS_PSM_T8: return GSMem::ReadP8(vram, bp, bw, x, y);
+    case GS_PSM_T4: return GSMem::ReadP4(vram, bp, bw, x, y);
+    case GS_PSM_T8H: return GSMem::ReadP8H(vram, bp, bw, x, y);
+    case GS_PSM_T4HL: return GSMem::ReadP4HL(vram, bp, bw, x, y);
+    case GS_PSM_T4HH: return GSMem::ReadP4HH(vram, bp, bw, x, y);
+    default: return 0u;
+    }
+  }
 
   static uint32_t readRgba16(uint16_t c, uint8_t ta0, uint8_t ta1, bool aem) {
     uint32_t r = ((c >> 0) & 0x1Fu) << 3;
@@ -222,10 +268,11 @@ public:
     dcbSlot[0] = reinterpret_cast<uint32_t *>(aux + 0x30000);
     dcbSlot[1] = reinterpret_cast<uint32_t *>(aux + 0x38000);
 
-    // Build GSMem page tables and upload all 4 into GPU LUT buffer
+    // Build GSMem page tables and upload all 5 into GPU LUT buffer
     GSMem::InitLookupTables();
     memcpy(lutsPtr + 0x000000u, &GSMem::PageTableC32, sizeof(GSMem::PageTableC32));
-    memcpy(lutsPtr + 0x020000u, &GSMem::PageTableZ16S, sizeof(GSMem::PageTableZ16S));
+    memcpy(lutsPtr + 0x020000u, &GSMem::PageTableC16, sizeof(GSMem::PageTableC16));
+    memcpy(lutsPtr + 0x1E0000u, &GSMem::PageTableC16S, sizeof(GSMem::PageTableC16S));
     {
       using P8T = GSMem::PixelStorageTraits<GSMem::P8>;
       using P4T = GSMem::PixelStorageTraits<GSMem::P4>;
@@ -376,42 +423,180 @@ public:
     ++clutGen;
   }
 
+  void beginTransfer(const GSTransferCommand &cmd) {
+    xfer = cmd;
+    xferX = 0u;
+    xferY = 0u;
+    xferActive = (cmd.direction == 0u && cmd.trxreg.rrw > 0u && cmd.trxreg.rrh > 0u);
+    if (cmd.direction == 2u && cmd.trxreg.rrw > 0u && cmd.trxreg.rrh > 0u) {
+      // Local-to-Local VRAM blit
+      const uint32_t sbw = cmd.bitbltbuf.sbw ? cmd.bitbltbuf.sbw : 1u;
+      const uint32_t dbw = cmd.bitbltbuf.dbw ? cmd.bitbltbuf.dbw : 1u;
+      for (uint32_t y = 0; y < cmd.trxreg.rrh; ++y) {
+        for (uint32_t x = 0; x < cmd.trxreg.rrw; ++x) {
+          uint32_t v = readVramPixel(vramPtr, cmd.bitbltbuf.spsm, cmd.bitbltbuf.sbp, sbw,
+                                     cmd.trxpos.ssax + x, cmd.trxpos.ssay + y);
+          writeVramPixel(vramPtr, cmd.bitbltbuf.dpsm, cmd.bitbltbuf.dbp, dbw,
+                         cmd.trxpos.dsax + x, cmd.trxpos.dsay + y, v);
+        }
+      }
+    }
+  }
+
+  void uploadImage(const uint8_t *data, uint32_t sizeBytes) {
+    if (!xferActive || !data || !sizeBytes)
+      return;
+    const uint32_t psm = xfer.bitbltbuf.dpsm & 0x3Fu;
+    const uint32_t bp = xfer.bitbltbuf.dbp;
+    const uint32_t bw = xfer.bitbltbuf.dbw ? xfer.bitbltbuf.dbw : 1u;
+    const uint32_t w = xfer.trxreg.rrw;
+    const uint32_t h = xfer.trxreg.rrh;
+    const uint32_t dx = xfer.trxpos.dsax;
+    const uint32_t dy = xfer.trxpos.dsay;
+
+    auto advance = [&]() {
+      if (++xferX >= w) {
+        xferX = 0u;
+        if (++xferY >= h)
+          xferActive = false;
+      }
+    };
+
+    if (psm == GS_PSM_CT32) {
+      for (uint32_t off = 0; off + 4u <= sizeBytes && xferActive; off += 4u) {
+        uint32_t v = 0;
+        memcpy(&v, data + off, 4u);
+        GSMem::WriteCT32(vramPtr, bp, bw, dx + xferX, dy + xferY, v);
+        advance();
+      }
+    } else if (psm == GS_PSM_CT24) {
+      for (uint32_t off = 0; off + 3u <= sizeBytes && xferActive; off += 3u) {
+        uint32_t v = uint32_t(data[off]) | (uint32_t(data[off + 1]) << 8) |
+                     (uint32_t(data[off + 2]) << 16);
+        GSMem::WriteCT24(vramPtr, bp, bw, dx + xferX, dy + xferY, v);
+        advance();
+      }
+    } else if (psm == GS_PSM_CT16 || psm == GS_PSM_CT16S) {
+      for (uint32_t off = 0; off + 2u <= sizeBytes && xferActive; off += 2u) {
+        uint16_t v = 0;
+        memcpy(&v, data + off, 2u);
+        if (psm == GS_PSM_CT16)
+          GSMem::WriteCT16(vramPtr, bp, bw, dx + xferX, dy + xferY, v);
+        else
+          GSMem::WriteCT16S(vramPtr, bp, bw, dx + xferX, dy + xferY, v);
+        advance();
+      }
+    } else if (psm == GS_PSM_T8 || psm == GS_PSM_T8H) {
+      for (uint32_t off = 0; off < sizeBytes && xferActive; ++off) {
+        if (psm == GS_PSM_T8)
+          GSMem::WriteP8(vramPtr, bp, bw, dx + xferX, dy + xferY, data[off]);
+        else
+          GSMem::WriteP8H(vramPtr, bp, bw, dx + xferX, dy + xferY, data[off]);
+        advance();
+      }
+    } else if (psm == GS_PSM_T4 || psm == GS_PSM_T4HL || psm == GS_PSM_T4HH) {
+      for (uint32_t off = 0; off < sizeBytes && xferActive; ++off) {
+        uint8_t b = data[off];
+        for (uint32_t n = 0; n < 2u && xferActive; ++n) {
+          uint32_t nib = n ? (b >> 4) : (b & 0xFu);
+          if (psm == GS_PSM_T4)
+            GSMem::WriteP4(vramPtr, bp, bw, dx + xferX, dy + xferY, nib);
+          else if (psm == GS_PSM_T4HL)
+            GSMem::WriteP4HL(vramPtr, bp, bw, dx + xferX, dy + xferY, nib);
+          else
+            GSMem::WriteP4HH(vramPtr, bp, bw, dx + xferX, dy + xferY, nib);
+          advance();
+        }
+      }
+    }
+  }
+
+  void clearFramebuffer(const GSContext &ctx, uint32_t rgba) {
+    if (prims.size() >= kMaxPrims)
+      return;
+    lastFbp = ctx.frame.fbp;
+    lastFbw = ctx.frame.fbw ? ctx.frame.fbw : 10u;
+    lastFpsm = ctx.frame.psm;
+    lastZbp = ctx.zbuf.zbp;
+    GpuPrim gp{};
+    gp.fx0 = static_cast<float>(ctx.scissor.x0);
+    gp.fy0 = static_cast<float>(ctx.scissor.y0);
+    gp.fx1 = static_cast<float>(std::min<uint32_t>(kGameW, ctx.scissor.x1 + 1u));
+    gp.fy1 = static_cast<float>(std::min<uint32_t>(kGameH, ctx.scissor.y1 + 1u));
+    gp.rgba1 = rgba;
+    gp.fogAndFlags = 1u << 24; // sprite, no TME/ABE/FGE
+    gp.clutAndPsm = 1u << 30;  // primKind = SPRITE
+    gp.testReg = 1u << 19;     // zmsk = 1, ZTE = 0, ATE = 0
+    gp.sc0 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x0) |
+             (std::min<uint32_t>(kGameH - 1u, ctx.scissor.y0) << 16);
+    gp.sc1 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x1) |
+             (std::min<uint32_t>(kGameH - 1u, ctx.scissor.y1) << 16);
+    gp.fbmsk = ctx.frame.fbmsk;
+    prims.push_back(gp);
+  }
+
+  void writeVram(uint32_t psm, uint32_t bp, uint32_t bw, uint32_t x, uint32_t y, uint32_t val) {
+    writeVramPixel(vramPtr, psm, bp, bw ? bw : 1u, x, y, val);
+  }
+
   void submit(const GSPrimitiveBatch &b) {
     if (prims.size() >= kMaxPrims)
       return;
     const auto &st = b.state;
     const auto &ctx = st.context;
     const uint32_t type = st.prim.type;
-    const bool isSprite = (type == 6u);
-    if (!isSprite && b.vertexCount < 3u)
-      return;
-    if (isSprite && b.vertexCount < 2u)
-      return;
+    uint32_t primKind = 0u; // 0=TRI, 1=SPRITE, 2=LINE, 3=POINT
+    if (type == GS_PRIM_SPRITE) {
+      primKind = 1u;
+      if (b.vertexCount < 2u) return;
+    } else if (type == GS_PRIM_LINE || type == GS_PRIM_LINESTRIP) {
+      primKind = 2u;
+      if (b.vertexCount < 2u) return;
+    } else if (type == GS_PRIM_POINT) {
+      primKind = 3u;
+      if (b.vertexCount < 1u) return;
+    } else {
+      if (b.vertexCount < 3u) return;
+    }
 
     lastFbp = ctx.frame.fbp;
     lastFbw = ctx.frame.fbw ? ctx.frame.fbw : 10u;
+    lastFpsm = ctx.frame.psm;
     lastZbp = ctx.zbuf.zbp;
 
     GpuPrim gp{};
     const auto &v0 = b.vertices[0];
-    const auto &v1 = b.vertices[1];
-    const auto &v2 = isSprite ? b.vertices[1] : b.vertices[2];
+    const auto &v1 = (primKind == 3u) ? b.vertices[0] : b.vertices[1];
+    const auto &v2 = (primKind == 0u) ? b.vertices[2] : v1;
 
     const float ofx = static_cast<float>(ctx.xyoffset.ofx >> 4);
     const float ofy = static_cast<float>(ctx.xyoffset.ofy >> 4);
-    if (isSprite) {
+    const bool fst = st.prim.fst;
+    auto texCoordU = [fst](const GSVertex &v) -> float {
+      return fst ? (static_cast<float>(v.u) / 16.0f) : v.s;
+    };
+    auto texCoordV = [fst](const GSVertex &v) -> float {
+      return fst ? (static_cast<float>(v.v) / 16.0f) : v.t;
+    };
+
+    if (primKind == 1u) { // SPRITE
       const float x0 = v0.x - ofx;
       const float y0 = v0.y - ofy;
       const float x1 = v1.x - ofx;
       const float y1 = v1.y - ofy;
+      const bool flipX = (x0 > x1);
+      const bool flipY = (y0 > y1);
       gp.fx0 = std::min(x0, x1);
       gp.fy0 = std::min(y0, y1);
       gp.fx1 = std::max(x0, x1);
       gp.fy1 = std::max(y0, y1);
       gp.fz1 = static_cast<float>(v1.z);
-      gp.s0 = v0.s; gp.t0 = v0.t; gp.q0 = v0.q;
-      gp.s1 = v1.s; gp.t1 = v1.t; gp.q1 = v1.q;
-    } else {
+      gp.s0 = flipX ? texCoordU(v1) : texCoordU(v0);
+      gp.s1 = flipX ? texCoordU(v0) : texCoordU(v1);
+      gp.t0 = flipY ? texCoordV(v1) : texCoordV(v0);
+      gp.t1 = flipY ? texCoordV(v0) : texCoordV(v1);
+      gp.q0 = v0.q; gp.q1 = v1.q;
+    } else if (primKind == 0u) { // TRIANGLE
       gp.fx0 = v0.x - ofx;
       gp.fy0 = v0.y - ofy;
       gp.fz0 = static_cast<float>(v0.z);
@@ -426,9 +611,18 @@ public:
       if (std::fabs(denom) < 1.0e-6f)
         return;
       gp.invDen = 1.0f / denom;
-      gp.s0 = v0.s; gp.t0 = v0.t; gp.q0 = v0.q;
-      gp.s1 = v1.s; gp.t1 = v1.t; gp.q1 = v1.q;
-      gp.s2 = v2.s; gp.t2 = v2.t; gp.q2 = v2.q;
+      gp.s0 = texCoordU(v0); gp.t0 = texCoordV(v0); gp.q0 = v0.q;
+      gp.s1 = texCoordU(v1); gp.t1 = texCoordV(v1); gp.q1 = v1.q;
+      gp.s2 = texCoordU(v2); gp.t2 = texCoordV(v2); gp.q2 = v2.q;
+    } else { // LINE (2) or POINT (3)
+      gp.fx0 = v0.x - ofx;
+      gp.fy0 = v0.y - ofy;
+      gp.fz0 = static_cast<float>(v0.z);
+      gp.fx1 = v1.x - ofx;
+      gp.fy1 = v1.y - ofy;
+      gp.fz1 = static_cast<float>(v1.z);
+      gp.s0 = texCoordU(v0); gp.t0 = texCoordV(v0); gp.q0 = v0.q;
+      gp.s1 = texCoordU(v1); gp.t1 = texCoordV(v1); gp.q1 = v1.q;
     }
 
     auto packRgba = [](const GSVertex &v) -> uint32_t {
@@ -440,69 +634,86 @@ public:
     gp.rgba2 = packRgba(v2);
 
     uint32_t flags = 0u;
-    if (isSprite) flags |= 1u;
+    if (primKind == 1u) flags |= 1u;
     if (st.prim.tme) flags |= 2u;
     if (st.prim.iip) flags |= 4u;
     if (st.prim.abe) flags |= 8u;
     if (st.prim.fge) flags |= 16u;
     if (st.linearFilter) flags |= 32u;
-    if (ctx.tex0.psm == GS_PSM_T4) flags |= 64u;
-    if ((ctx.clamp & 3u) == 1u) flags |= 128u;
+    if (fst) flags |= 64u;
+    if (st.pabe) flags |= 128u;
     gp.fogAndFlags = uint32_t(v0.fog) | (uint32_t(v1.fog) << 8) |
                      (uint32_t(v2.fog) << 16) | (flags << 24);
 
+    uint32_t clutIdx = 0u;
+    const uint32_t fbaBit = (ctx.fba & 1ull) ? 1u : 0u;
+    gp.texInfo = fbaBit << 31;
+    uint32_t tpsm = 0u;
+    const uint32_t wms = static_cast<uint32_t>(ctx.clamp & 3ull);
+    const uint32_t wmt = static_cast<uint32_t>((ctx.clamp >> 2) & 3ull);
     if (st.prim.tme) {
       const auto &tex = ctx.tex0;
+      tpsm = tex.psm & 0x3Fu;
       uint32_t twLog = 0, thLog = 0;
       while ((1u << twLog) < st.textureWidth && twLog < 10u) ++twLog;
       while ((1u << thLog) < st.textureHeight && thLog < 10u) ++thLog;
       gp.texInfo = (tex.tbp0 & 0x3FFFu) | ((tex.tbw & 0x3Fu) << 14) |
-                   (twLog << 20) | (thLog << 24) | ((tex.tcc & 1u) << 28);
+                   (twLog << 20) | (thLog << 24) | ((tex.tcc & 1u) << 28) |
+                   ((tex.tfx & 3u) << 29) | (fbaBit << 31);
 
-      const uint64_t clutKey = uint64_t(tex.cpsm) | (uint64_t(tex.csa) << 8) |
-                               (uint64_t(tex.psm) << 16) | (uint64_t(tex.csm) << 23) |
-                               (uint64_t(st.texa.ta0) << 24) |
-                               (uint64_t(st.texa.ta1) << 32) |
-                               (uint64_t(st.texa.aem ? 1u : 0u) << 40);
-      if (clutPool.empty() || clutGen != lastClutGen || clutKey != lastClutKey) {
-        if (clutPool.size() < kMaxCluts) {
-          clutPool.emplace_back();
-          auto &dst = clutPool.back();
-          const bool sixteenBit = (tex.cpsm == GS_PSM_CT16 || tex.cpsm == GS_PSM_CT16S);
-          const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
-          const uint32_t clutBase = (static_cast<uint32_t>(tex.csa) & csaMask) << 4u;
-          const bool eightBit = (tex.psm == GS_PSM_T8 || tex.psm == GS_PSM_T8H);
-          const uint32_t maxIdx = (tex.psm == GS_PSM_T4) ? 16u : 256u;
-          for (uint32_t i = 0; i < 256u; ++i) {
-            const uint32_t srcIdx = (maxIdx == 16u) ? (i & 15u) : i;
-            uint32_t ci = (clutBase + srcIdx) & (sixteenBit ? 0x1FFu : 0x0FFu);
-            if (!sixteenBit && tex.csm == 0u && eightBit) {
-              const uint32_t blk = std::min((srcIdx & 0xF0u) + clutBase, 240u);
-              ci = blk + (srcIdx & 0x0Fu);
-            }
-            if (sixteenBit) {
-              dst[i] = readRgba16(clutRam[ci], st.texa.ta0, st.texa.ta1, st.texa.aem);
-            } else {
-              uint32_t c = uint32_t(clutRam[ci]) | (uint32_t(clutRam[ci + 256u]) << 16u);
-              if (tex.cpsm == GS_PSM_CT24) {
-                uint32_t a = (st.texa.aem && (c & 0xFFFFFFu) == 0u) ? 0u : st.texa.ta0;
-                c = (c & 0xFFFFFFu) | (a << 24);
+      const bool isPaletted = (tpsm == GS_PSM_T8 || tpsm == GS_PSM_T4 ||
+                               tpsm == GS_PSM_T8H || tpsm == GS_PSM_T4HL ||
+                               tpsm == GS_PSM_T4HH);
+      if (isPaletted) {
+        const uint64_t clutKey = uint64_t(tex.cpsm) | (uint64_t(tex.csa) << 8) |
+                                 (uint64_t(tex.psm) << 16) | (uint64_t(tex.csm) << 23) |
+                                 (uint64_t(st.texa.ta0) << 24) |
+                                 (uint64_t(st.texa.ta1) << 32) |
+                                 (uint64_t(st.texa.aem ? 1u : 0u) << 40);
+        if (clutPool.empty() || clutGen != lastClutGen || clutKey != lastClutKey) {
+          if (clutPool.size() < kMaxCluts) {
+            clutPool.emplace_back();
+            auto &dst = clutPool.back();
+            const bool sixteenBit = (tex.cpsm == GS_PSM_CT16 || tex.cpsm == GS_PSM_CT16S);
+            const uint32_t csaMask = sixteenBit ? 0x1Fu : 0x0Fu;
+            const uint32_t clutBase = (static_cast<uint32_t>(tex.csa) & csaMask) << 4u;
+            const bool eightBit = (tpsm == GS_PSM_T8 || tpsm == GS_PSM_T8H);
+            const bool fourBit = !eightBit;
+            for (uint32_t i = 0; i < 256u; ++i) {
+              const uint32_t srcIdx = fourBit ? (i & 15u) : i;
+              uint32_t ci = (clutBase + srcIdx) & (sixteenBit ? 0x1FFu : 0x0FFu);
+              if (!sixteenBit && tex.csm == 0u && eightBit) {
+                const uint32_t blk = std::min((srcIdx & 0xF0u) + clutBase, 240u);
+                ci = blk + (srcIdx & 0x0Fu);
               }
-              dst[i] = c;
+              if (sixteenBit) {
+                dst[i] = readRgba16(clutRam[ci], st.texa.ta0, st.texa.ta1, st.texa.aem);
+              } else {
+                uint32_t c = uint32_t(clutRam[ci]) | (uint32_t(clutRam[ci + 256u]) << 16u);
+                if (tex.cpsm == GS_PSM_CT24) {
+                  uint32_t a = (st.texa.aem && (c & 0xFFFFFFu) == 0u) ? 0u : st.texa.ta0;
+                  c = (c & 0xFFFFFFu) | (a << 24);
+                }
+                dst[i] = c;
+              }
             }
+            lastClutGen = clutGen;
+            lastClutKey = clutKey;
           }
-          lastClutGen = clutGen;
-          lastClutKey = clutKey;
         }
+        clutIdx = static_cast<uint32_t>((clutPool.size() - 1u) * 256u);
       }
-      gp.clutIndex = static_cast<uint32_t>((clutPool.size() - 1u) * 256u);
     }
+    gp.clutAndPsm = (clutIdx & 0xFFFFFu) | (tpsm << 20) | (wms << 26) |
+                    (wmt << 28) | (primKind << 30);
 
     const uint32_t zmsk = ctx.zbuf.zmask ? 1u : 0u;
     gp.testReg = static_cast<uint32_t>(ctx.test & 0x7FFFFull) | (zmsk << 19);
     gp.alphaReg = static_cast<uint32_t>(ctx.alpha & 0xFFull) |
-                  static_cast<uint32_t>((ctx.alpha >> 24) & 0xFF00u);
-    gp.fogCol = uint32_t(st.fogR) | (uint32_t(st.fogG) << 8) | (uint32_t(st.fogB) << 16);
+                  static_cast<uint32_t>((ctx.alpha >> 24) & 0xFF00u) |
+                  (uint32_t(st.texa.ta0) << 16) | (uint32_t(st.texa.ta1) << 24);
+    gp.fogCol = uint32_t(st.fogR) | (uint32_t(st.fogG) << 8) |
+                (uint32_t(st.fogB) << 16) | ((st.texa.aem ? 1u : 0u) << 24);
 
     const uint32_t scx0 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x0);
     const uint32_t scx1 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x1);
@@ -510,6 +721,14 @@ public:
     const uint32_t scy1 = std::min<uint32_t>(kGameH - 1u, ctx.scissor.y1);
     gp.sc0 = scx0 | (scy0 << 16);
     gp.sc1 = scx1 | (scy1 << 16);
+    gp.fbmsk = ctx.frame.fbmsk;
+
+    const uint32_t minU = static_cast<uint32_t>((ctx.clamp >> 4) & 0x3FFull);
+    const uint32_t maxU = static_cast<uint32_t>((ctx.clamp >> 14) & 0x3FFull);
+    const uint32_t minV = static_cast<uint32_t>((ctx.clamp >> 24) & 0x3FFull);
+    const uint32_t maxV = static_cast<uint32_t>((ctx.clamp >> 34) & 0x3FFull);
+    gp.clampReg = std::min(minU, 255u) | (std::min(maxU, 255u) << 8) |
+                  (std::min(minV, 255u) << 16) | (std::min(maxV, 255u) << 24);
 
     prims.push_back(gp);
   }
@@ -524,11 +743,21 @@ public:
     std::vector<PrimBBox> bboxes(prims.size());
     for (size_t i = 0; i < prims.size(); ++i) {
       const auto &p = prims[i];
-      const bool isSprite = ((p.fogAndFlags >> 24) & 1u) != 0u;
-      float minX = isSprite ? p.fx0 : std::min({p.fx0, p.fx1, p.fx2});
-      float maxX = isSprite ? p.fx1 : std::max({p.fx0, p.fx1, p.fx2});
-      float minY = isSprite ? p.fy0 : std::min({p.fy0, p.fy1, p.fy2});
-      float maxY = isSprite ? p.fy1 : std::max({p.fy0, p.fy1, p.fy2});
+      const uint32_t kind = (p.clutAndPsm >> 30) & 3u;
+      float minX, maxX, minY, maxY;
+      if (kind == 0u) { // TRIANGLE
+        minX = std::min({p.fx0, p.fx1, p.fx2});
+        maxX = std::max({p.fx0, p.fx1, p.fx2});
+        minY = std::min({p.fy0, p.fy1, p.fy2});
+        maxY = std::max({p.fy0, p.fy1, p.fy2});
+      } else if (kind == 1u) { // SPRITE
+        minX = p.fx0; maxX = p.fx1; minY = p.fy0; maxY = p.fy1;
+      } else if (kind == 2u) { // LINE
+        minX = std::min(p.fx0, p.fx1) - 1.0f; maxX = std::max(p.fx0, p.fx1) + 1.0f;
+        minY = std::min(p.fy0, p.fy1) - 1.0f; maxY = std::max(p.fy0, p.fy1) + 1.0f;
+      } else { // POINT
+        minX = p.fx0; maxX = p.fx0; minY = p.fy0; maxY = p.fy0;
+      }
       int ix0 = std::max<int>(static_cast<int>(p.sc0 & 0xFFFFu), static_cast<int>(std::floor(minX)));
       int ix1 = std::min<int>(static_cast<int>(p.sc1 & 0xFFFFu), static_cast<int>(std::ceil(maxX)));
       int iy0 = std::max<int>(static_cast<int>(p.sc0 >> 16), static_cast<int>(std::floor(minY)));
@@ -596,7 +825,8 @@ public:
     makeBufferVSharp(rUser + 0, reinterpret_cast<uint64_t>(vramPtr), kVramSize);
     makeBufferVSharp(rUser + 4, reinterpret_cast<uint64_t>(lutsPtr), kLutsSize);
     makeBufferVSharp(rUser + 8, reinterpret_cast<uint64_t>(scene), kSceneSlotSize);
-    rUser[12] = lastFbp | (lastFbw << 16);
+    rUser[12] = (lastFbp & 0x1FFu) | ((lastFbw & 0x3Fu) << 9) |
+                (encodeFpsm(lastFpsm) << 16);
     rUser[13] = lastZbp | (lastFbw << 16);
     rUser[14] = kPrimsOff;
     rUser[15] = kClutPoolOff;
@@ -719,13 +949,17 @@ bool run(FILE *f, FILE *log) {
       GSTransferCommand t;
       if (!get(f, t))
         return false;
+      gpu.beginTransfer(t);
       break;
     }
     case 3: {
       uint32_t n;
       if (!get(f, n) || n > (16u << 20))
         return false;
-      fseek(f, static_cast<long>(n), SEEK_CUR);
+      std::vector<uint8_t> img(n);
+      if (n && fread(img.data(), 1, n, f) != n)
+        return false;
+      gpu.uploadImage(img.data(), n);
       break;
     }
     case 4:
@@ -735,12 +969,14 @@ bool run(FILE *f, FILE *log) {
       uint32_t rgba;
       if (!get(f, c) || !get(f, rgba))
         return false;
+      gpu.clearFramebuffer(c, rgba);
       break;
     }
     case 6: {
       uint32_t a[6];
       if (!get(f, a))
         return false;
+      gpu.writeVram(a[0], a[1], a[2], a[3], a[4], a[5]);
       break;
     }
     case 7: {
