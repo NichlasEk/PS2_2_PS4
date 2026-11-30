@@ -459,14 +459,42 @@ int main(void) {
     memset(ram, 0, RAM_SIZE);
     int compare_test = argc == 4 && strcmp(argv[3], "--timer-compare") == 0;
 #ifdef __ORBIS__
-    const char *image_path = (argc >= 2 && argv[1] && argv[1][0]) ? argv[1] : "/app0/kernel-image.bin";
-    const char *disc_path  = (argc >= 3 && argv[2] && argv[2][0]) ? argv[2] : "/app0/GRADIUS_V.iso";
-    if (!mount_guest_disc(disc_path)) {
-        fprintf(report, "PS4: failed to mount disc at %s\n", disc_path);
+    const char *disc_candidates[] = {
+        (argc >= 3 && argv[2] && argv[2][0]) ? argv[2] : NULL,
+        "/app0/GRADIUS_V.iso",
+        "/data/gradius-v/GRADIUS_V.iso",
+        "/data/GRADIUS_V.iso",
+    };
+    const char *disc_path = NULL;
+    for (unsigned i = 0; i < sizeof(disc_candidates) / sizeof(disc_candidates[0]); ++i) {
+        if (disc_candidates[i] && mount_guest_disc(disc_candidates[i])) {
+            disc_path = disc_candidates[i];
+            break;
+        }
+    }
+    if (!disc_path) {
+        fprintf(report, "PS4: failed to mount GRADIUS_V.iso (/app0, /data/gradius-v, /data)\n");
         fflush(report);
         return 1;
     }
-    FILE *image = fopen(image_path, "rb");
+    fprintf(report, "PS4: mounted disc at %s\n", disc_path);
+    const char *image_candidates[] = {
+        (argc >= 2 && argv[1] && argv[1][0]) ? argv[1] : NULL,
+        "/app0/kernel-image.bin",
+        "/data/gradius-v/kernel-image.bin",
+        "/data/kernel-image.bin",
+    };
+    FILE *image = NULL;
+    for (unsigned i = 0; i < sizeof(image_candidates) / sizeof(image_candidates[0]); ++i) {
+        if (image_candidates[i]) {
+            image = fopen(image_candidates[i], "rb");
+            if (image) {
+                fprintf(report, "PS4: loaded kernel image at %s\n", image_candidates[i]);
+                break;
+            }
+        }
+    }
+    fflush(report);
 #else
     if ((argc != 3 && !compare_test) || !mount_guest_disc(argv[2])) return 1;
     FILE *image = fopen(argv[1], "rb");
