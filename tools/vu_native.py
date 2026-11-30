@@ -136,22 +136,62 @@ def generate(core, vu, profile, limit):
     issue_start = core.index(lookup, start)
     issue_end = core.index('        if (programEnded)\n            break;', issue_start)
     issue = core[issue_start:issue_end].replace('            break;', '            return false;')
-    issue = issue.replace('execUpper(', 'executeUpper(').replace('execLower(', 'executeLower(')
+    first = issue.index('        const VfAccess upperWrite')
+    last = issue.index('        // ACC is already', first)
+    generic_operations = issue[first:last]
+    issue = issue[:first] + '        executeOperations();\n        m_viBranchBackupValid = false;\n' + issue[last:]
+    generic_operations = generic_operations.replace('        m_viBranchBackupValid = false;\n', '')
     issue += '        return !programEnded;\n'
     upper_impl = body(upper.read_text(), 'VU1Interpreter::execUpper(')
-    lower_impl = body(lower.read_text(), 'VU1Interpreter::execLower(')
+    upper_impl = upper_impl.replace('float *vd = m_state.vf[fd];',
+                                    'float *vd = upperResult ? upperResult : m_state.vf[fd];')
+    upper_impl = upper_impl.replace('float *vtDest = m_state.vf[ft];',
+                                    'float *vtDest = upperResult ? upperResult : m_state.vf[ft];')
+    lower_impl = body(lower.read_text(), 'VU1Interpreter::execLower(').replace('applyDest(', 'writeLower(')
     ops = '''
-    auto issue = [&](const DecodedInstructionPair& decoded, auto&& executeUpper,
-                     auto&& executeLower) __attribute__((always_inline)) -> bool {
+    auto issue = [&](const DecodedInstructionPair& decoded, auto&& executeOperations)
+                 __attribute__((always_inline)) -> bool {
 ''' + issue + '    };\n'
     ops += native_decoder(core, (vu / 'ps2_vu1_detail.h').read_text())
     ops += '''
     auto nativeIssue = [&]<uint32_t lo, uint32_t hi>() __attribute__((noinline)) {
         static constexpr auto decoded = NativeDecoder::decodeInstructionPair(lo, hi);
-        auto upper = [&](uint32_t instr) __attribute__((always_inline)) ''' + upper_impl + ''';
-        auto lower = [&](uint32_t instr, uint8_t* vuData, uint32_t dataSize, GS& gs,
-                         PS2Memory* memory, uint32_t upperInstr) __attribute__((always_inline)) ''' + lower_impl + ''';
-        return issue(decoded, upper, lower);
+        return issue(decoded, [&]() __attribute__((always_inline)) {
+            // Keep source registers visible to both halves until retirement.
+            constexpr auto upperWrite = decoded.upperUsage.vfWrite;
+            constexpr auto lowerWrite = decoded.lowerUsage.vfWrite;
+            constexpr bool writeLowerVf = lowerWrite.reg && decoded.suppressedLowerVf != lowerWrite.reg;
+            constexpr auto vfLatency = [](const InstructionUsage &usage) {
+                return usage.vfLatency ? usage.vfLatency : usage.latency;
+            };
+            static_assert(!upperWrite.reg || vfLatency(decoded.upperUsage) == kFmacLatency);
+            static_assert(!writeLowerVf || vfLatency(decoded.lowerUsage) == kFmacLatency);
+            float *upperResult = nullptr, *lowerResult = nullptr;
+            if constexpr (upperWrite.reg)
+                upperResult = reserveVfWrite(vuMasks(this), m_vfWritePipeline, m_cycle,
+                                             upperWrite.reg, upperWrite.lanes);
+            if constexpr (writeLowerVf) {
+                lowerResult = reserveVfWrite(vuMasks(this), m_vfWritePipeline, m_cycle,
+                                             lowerWrite.reg, lowerWrite.lanes);
+                // A load outside the provided VU RAM can leave the old value intact.
+                std::memcpy(lowerResult, m_state.vf[lowerWrite.reg], 16u);
+            }
+            auto writeLower = [&](float *dst, const float *value, uint8_t lanes) __attribute__((always_inline)) {
+                if constexpr (writeLowerVf) applyDest(lowerResult, value, lanes);
+                else if constexpr (!lowerWrite.reg) applyDest(dst, value, lanes);
+            };
+            auto upper = [&](uint32_t instr) __attribute__((always_inline)) ''' + upper_impl + ''';
+            auto lower = [&](uint32_t instr, uint8_t* vuData, uint32_t dataSize, GS& gs,
+                             PS2Memory* memory, uint32_t upperInstr) __attribute__((always_inline)) ''' + lower_impl + ''';
+            if (!isUpperNop(hi)) upper(hi);
+            if constexpr (decoded.iBit) {
+                float immediate;
+                std::memcpy(&immediate, &decoded.lower, sizeof(immediate));
+                m_state.i = normalizeOperand(immediate);
+            } else if constexpr (lo != 0u && lo != 0x8000033cu) {
+                lower(lo, vuData, dataSize, gs, memory, hi);
+            }
+        });
     };
 '''
     loop = core[start:issue_start]
@@ -159,8 +199,8 @@ def generate(core, vu, profile, limit):
     setup, dispatch = emit_dispatch(profile, limit)
     loop = setup + loop[:i] + dispatch + loop[i:]
     loop += '''
-        if (!issue(decoded, [&](uint32_t op){ execUpper(op); },
-                   [&](auto&&... args){ execLower(args...); }))
+        if (!issue(decoded, [&] {
+''' + generic_operations + '''        }))
             break;
     }
 finished:

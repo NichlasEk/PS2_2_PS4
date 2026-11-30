@@ -347,3 +347,23 @@ The candidate eboot SHA-256 is cf0333760a0a128fb2e1d390b0e8c3a41b3654c0f9194f1cb
 For the final combat comparison, a single Cordial shadPS4 instance ran at a time with the same automated menu choices, held fire and vertical inputs. The candidate run ended before the control launched. A 60 Hz Wayland observer counted 945 changed pictures in 30 s on the candidate and 764 on the control (+60–90 s from process launch), giving 31.50 versus 25.47 images/s. The +85–95 s window rose from 20.0 to 30.3. In the separate early Stage 1 script the candidate reached 38.59 images/s at +78–95 s, against the previous build's 30.47 in two runs.
 
 The observer also saved low-resolution images about five times per second. Matching a sequence of background images from the curved corridor put the control's +89.95 s view at +81.72 s in the candidate. The following +93.02 s view matched +83.92 s. Screenshots confirm the same scroll landmarks. Counts over fixed wall-clock windows therefore include different game progress. Physical PS4 timing remains open.
+
+### 2026-11-30 — VU1 vector writeback during Stage 1 combat
+
+During 11 seconds of late Stage 1 combat on build 087325c in Cordial shadPS4, 34.5% of 5,167 EE-thread CPU samples landed in specialized VU issue handlers and 16.3% in commitReadyPipelines. The new handlers write vector results directly into the four-cycle pipeline. Both instruction halves retain access to the incoming vector registers. The decoded pair supplies the destination masks and suppresses a conflicting lower write. At retirement, the interpreter handles the two possible results in order, selects pending lanes with a vector mask and copies full-register results directly.
+
+Across five alternating CPU-pinned host replay runs, median times for 15 passes went from 189.70 to 178.34 ms for Stage 1, 163.22 to 155.97 ms for effects, and 197.61 to 186.82 ms for weapon selection. The 256 calls in each capture matched their reference state, memory and ordered GIF packet digests. The three short-budget captures and the relocated-program corpus also matched. An additional 64-pair profile exercised overlapping writes and reads across the upper and lower halves under specialization. The 256 synthetic inputs matched digest f9a6860939284472. Replaying each input one cycle at a time for 24 cycles on VU0 and VU1 matched the control at aggregate digest 562ea0d5534c2a15. The host memory, GS and VU suites passed 212/214, with the two previously recorded FMAC flag failures.
+
+The full-game executable has SHA-256 218f0f93de76a58adbebd120c5b26a25c14b98cb16bcfb7e66e136ccb921a7b3. The rollback is build/combat-opt/lazy.bin. Local replay, profiler and emulator artifacts are in build/vu-forward and build/native-movie/fw-*.
+
+An additional host prototype checked for pending work before calling commitReadyPipelines on each cycle. Median times increased from 177.39 to 179.60 ms for Stage 1, 155.41 to 157.75 ms for effects and 184.12 to 186.25 ms for weapon selection. The game build retains the unconditional call.
+
+The full-game test used the same US disc, scripted weapon selection, held fire and vertical inputs, with a 60 Hz Wayland observer. Only complete runs in which the emulator had exclusive use of the test session enter the comparison below. An early control and the direct-write-only build ran separately. A second series then ran the combined build, control, direct-write-only build and combined build sequentially. The early control carried the EE sampler during the final 11 seconds. Fixed windows are relative to emulator launch and can cover slightly different portions of the level.
+
+| Full-game executable | Changed images/s at +60–90 s | Changed images/s at +85–95 s |
+| --- | --- | --- |
+| 087325c | 31.53, 30.20 | 29.7, 28.7 |
+| Direct writes alone | 32.03, 30.77 | 29.8, 29.3 |
+| Direct writes and masked retirement | 31.67, 31.90 | 28.7, 29.6 |
+
+Matching the same corridor backdrop at +92.93 s in the unprofiled control placed it at +91.13 and +91.32 s in the two combined runs. Across the matched section starting at the control's +72.09 s, the observed rates were 26.98 images/s for the control and 28.10 and 28.78 for the combined build. The combat measurements show a modest improvement with run-to-run variation. The 60 FPS gameplay target and physical PS4 timing remain open. This round measured gameplay only.
