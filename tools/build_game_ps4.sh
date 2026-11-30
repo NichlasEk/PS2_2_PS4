@@ -78,6 +78,11 @@ if [[ -f "$VU_PROFILE" ]]; then
     profile_args=(--profile "$VU_PROFILE")
     # Each additional argument is an independent local scene capture.
     for capture in "${@:2}"; do profile_args+=(--profile "$capture"); done
+    for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin"; do
+        if [[ -f "$rc_cap" ]]; then
+            profile_args+=(--recomp-capture "$rc_cap")
+        fi
+    done
     echo "Generating native VU1 from profile: $VU_PROFILE"
     python3 "$PWD/tools/vu_native.py" "$out/gen/GradiusVu1Core.cpp" "$rt/src/lib/vu" "$out/gen/GradiusVu1Unity.cpp" "${profile_args[@]}" --limit "${GRADIUS_VU_LIMIT:-2048}"
 else

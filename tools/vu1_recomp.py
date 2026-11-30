@@ -1,0 +1,960 @@
+"""Static whole-microprogram VU1-to-C++ SSE4.1 recompiler for Gradius V.
+
+Reads one or more 256-call VU1 replay captures (33448-byte Sample records),
+extracts every distinct 16 KiB VU1 microcode image, performs static CFG,
+3-cycle lane-exact hazard analysis, and dead-flag liveness analysis, and emits
+compact native C++ lambdas inside VU1Interpreter::run() using SSE4.1 __m128
+vector math and direct goto control flow.
+
+Unrecognized microcode images automatically fall back to vu_native.py / interpreter.
+"""
+import argparse
+import struct
+from pathlib import Path
+
+SAMPLE_SIZE = 33448
+CODE_OFF = SAMPLE_SIZE - 32768
+BRANCH_HI7 = {0x20, 0x21, 0x24, 0x25, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F}
+DIRECT_BRANCH_HI7 = {0x20, 0x21, 0x28, 0x29, 0x2C, 0x2D, 0x2E, 0x2F}
+FLAG_READ_HI7 = {0x14, 0x15, 0x16, 0x17, 0x18, 0x1A, 0x1B}
+
+
+def fnv1a64(data: bytes) -> int:
+    h = 14695981039346656037
+    for b in data:
+        h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return h
+
+
+def dest_to_sse_blend(dest: int) -> int:
+    return ((dest & 8) >> 3) | ((dest & 4) >> 1) | ((dest & 2) << 1) | ((dest & 1) << 3)
+
+
+def sign_ext(val: int, bits: int) -> int:
+    sign = 1 << (bits - 1)
+    return (val & (sign - 1)) - (val & sign)
+
+
+def decode_upper_info(hi: int):
+    dest = (hi >> 21) & 0xF
+    ft = (hi >> 16) & 0x1F
+    fs = (hi >> 11) & 0x1F
+    fd = (hi >> 6) & 0x1F
+    op = hi & 0x3F
+    bc = hi & 3
+    bc_lane = 8 >> bc
+    reads = []
+    write = (0, 0)
+    writes_flags = False
+    reads_q = False
+
+    if op < 0x3C:
+        if op <= 0x1B:
+            reads = [(fs, dest), (ft, bc_lane)]
+            write = (fd, dest)
+            writes_flags = op not in range(0x10, 0x18)
+        elif op in (0x1C, 0x20, 0x21, 0x24, 0x25):
+            reads = [(fs, dest)]
+            write = (fd, dest)
+            writes_flags = True
+            reads_q = True
+        elif op in (0x1D, 0x1F):
+            reads = [(fs, dest)]
+            write = (fd, dest)
+        elif op in (0x1E, 0x22, 0x23, 0x26, 0x27):
+            reads = [(fs, dest)]
+            write = (fd, dest)
+            writes_flags = True
+        elif op in (0x28, 0x29, 0x2A, 0x2C, 0x2D):
+            reads = [(fs, dest), (ft, dest)]
+            write = (fd, dest)
+            writes_flags = True
+        elif op in (0x2B, 0x2F):
+            reads = [(fs, dest), (ft, dest)]
+            write = (fd, dest)
+        elif op == 0x2E:
+            reads = [(fs, 0xE), (ft, 0xE)]
+            write = (fd, 0xE)
+            writes_flags = True
+        return reads, write, writes_flags, reads_q, False
+
+    spec = (hi & 3) | ((hi >> 4) & 0x7C)
+    if spec in (0x2F, 0x30):
+        return [], (0, 0), False, False, True
+    if spec <= 0x0F or (0x18 <= spec <= 0x1B):
+        reads = [(fs, dest), (ft, bc_lane)]
+        writes_flags = True
+    elif spec in (0x1C, 0x20, 0x21, 0x24, 0x25):
+        reads = [(fs, dest)]
+        writes_flags = True
+        reads_q = True
+    elif spec in (0x1E, 0x22, 0x23, 0x26, 0x27):
+        reads = [(fs, dest)]
+        writes_flags = True
+    elif spec in (0x28, 0x29, 0x2A, 0x2C, 0x2D):
+        reads = [(fs, dest), (ft, dest)]
+        writes_flags = True
+    elif spec == 0x2E:
+        reads = [(fs, 0xE), (ft, 0xE)]
+        writes_flags = True
+    elif 0x10 <= spec <= 0x17:
+        reads = [(fs, dest)]
+        write = (ft, dest)
+    elif spec == 0x1D:
+        reads = [(fs, dest)]
+        write = (ft, dest)
+    elif spec == 0x1F:
+        reads = [(fs, 0xE), (ft, 0x1)]
+    return reads, write, writes_flags, reads_q, False
+
+
+def decode_lower_info(lo: int, i_bit: bool):
+    """Return (reads, write, is_branch, branch_tgt_rel, reads_flags, is_nop, vi_write_reg)."""
+    if i_bit:
+        return [], (0, 0), False, None, False, False, 0
+    hi7 = (lo >> 25) & 0x7F
+    dest = (lo >> 21) & 0xF
+    ft = (lo >> 16) & 0x1F
+    fs = (lo >> 11) & 0x1F
+    vit = (lo >> 16) & 0xF
+    vis = (lo >> 11) & 0xF
+    vid = (lo >> 6) & 0xF
+    reads = []
+    write = (0, 0)
+    vi_w = 0
+    if hi7 == 0x00:  # LQ
+        write = (ft, dest)
+    elif hi7 == 0x01:  # SQ
+        reads = [(fs, dest)]
+    elif hi7 == 0x04:  # ILW
+        vi_w = vit
+    elif hi7 in (0x08, 0x09):  # IADDIU, ISUBIU
+        vi_w = vit
+    elif hi7 in (0x10, 0x12, 0x13):  # FCEQ, FCAND, FCOR
+        vi_w = 1
+    elif hi7 in FLAG_READ_HI7:
+        vi_w = vit if hi7 != 0x15 else 0
+        return [], (0, 0), False, None, True, False, vi_w
+    elif hi7 == 0x1C:  # FCGET
+        vi_w = vit
+    elif hi7 in BRANCH_HI7:
+        rel = sign_ext(lo & 0x7FF, 11) if hi7 in DIRECT_BRANCH_HI7 else None
+        return [], (0, 0), True, rel, False, False, (vit if hi7 in (0x21, 0x25) else 0)
+    elif hi7 == 0x40:
+        lop = lo & 0x3F
+        if lop in (0x30, 0x31, 0x34, 0x35):  # IADD, ISUB, IAND, IOR
+            vi_w = vid
+        elif lop == 0x32:  # IADDI
+            vi_w = vit
+        elif lop >= 0x3C:
+            spec = (lo & 3) | ((lo >> 4) & 0x7C)
+            if spec == 0x30:
+                if ft == 0:
+                    return [], (0, 0), False, None, False, True, 0
+                reads = [(fs, dest)]
+                write = (ft, dest)
+            elif spec == 0x31:
+                reads = [(fs, 0xF)]
+                write = (ft, dest)
+            elif spec in (0x34, 0x36):
+                write = (ft, dest)
+                vi_w = vis
+            elif spec in (0x35, 0x37):
+                reads = [(fs, dest)]
+                vi_w = vit
+            elif spec == 0x38:
+                fsf = (lo >> 21) & 3
+                ftf = (lo >> 23) & 3
+                reads = [(fs, 8 >> fsf), (ft, 8 >> ftf)]
+            elif spec == 0x39:
+                ftf = (lo >> 23) & 3
+                reads = [(ft, 8 >> ftf)]
+            elif spec == 0x3A:
+                fsf = (lo >> 21) & 3
+                ftf = (lo >> 23) & 3
+                reads = [(fs, 8 >> fsf), (ft, 8 >> ftf)]
+            elif spec == 0x3C:
+                fsf = (lo >> 21) & 3
+                reads = [(fs, 8 >> fsf)]
+                vi_w = vit
+            elif spec == 0x3D:
+                write = (ft, dest)
+            elif spec == 0x3E:
+                vi_w = vit
+            elif spec in (0x40, 0x41, 0x64):
+                write = (ft, dest)
+            elif spec in (0x42, 0x43):
+                fsf = (lo >> 21) & 3
+                reads = [(fs, 8 >> fsf)]
+            elif spec in (0x68, 0x69):
+                vi_w = vit
+            elif 0x70 <= spec <= 0x7D and spec != 0x7B:
+                reads = [(fs, 0xF)]
+    return reads, write, False, None, False, False, vi_w
+
+
+def analyze_program(code: bytes):
+    pairs = []
+    last_nz = 0
+    for s in range(2048):
+        lo, hi = struct.unpack_from('<2I', code, s * 8)
+        if lo != 0 or hi != 0:
+            last_nz = s
+        i_bit = bool(hi & (1 << 31))
+        e_bit = bool(hi & (1 << 30))
+        d_bit = bool(hi & (1 << 28))
+        t_bit = bool(hi & (1 << 27))
+        u_reads, u_write, u_flags, u_reads_q, u_nop = decode_upper_info(hi)
+        l_reads, l_write, l_br, l_rel, l_reads_flags, l_nop, l_vi_w = decode_lower_info(lo, i_bit)
+        pairs.append({
+            'slot': s, 'lo': lo, 'hi': hi,
+            'i_bit': i_bit, 'e_bit': e_bit, 'd_bit': d_bit, 't_bit': t_bit,
+            'u_reads': u_reads, 'u_write': u_write, 'u_flags': u_flags,
+            'u_reads_q': u_reads_q, 'u_nop': u_nop,
+            'l_reads': l_reads, 'l_write': l_write, 'l_br': l_br,
+            'l_rel': l_rel, 'l_reads_flags': l_reads_flags, 'l_nop': l_nop,
+            'l_vi_w': l_vi_w,
+        })
+    pair_count = min(2048, last_nz + 2)
+
+    for s in range(pair_count):
+        p = pairs[s]
+        touched = [0] * 32
+        flag_hazard = False
+        conservative = False
+
+        def visit(cur, depth, pending_tgt):
+            nonlocal flag_hazard, conservative
+            if conservative or depth > 3:
+                return
+            if cur < 0 or cur >= pair_count:
+                conservative = True
+                return
+            cp = pairs[cur]
+            if depth > 0:
+                for reg, lanes in cp['u_reads']:
+                    touched[reg] |= lanes
+                for reg, lanes in cp['l_reads']:
+                    touched[reg] |= lanes
+                if cp['u_write'][0]:
+                    touched[cp['u_write'][0]] |= cp['u_write'][1]
+                if cp['l_write'][0]:
+                    touched[cp['l_write'][0]] |= cp['l_write'][1]
+                if cp['l_reads_flags']:
+                    flag_hazard = True
+            if depth == 3:
+                return
+            if cp['d_bit'] or cp['t_bit'] or cp['e_bit']:
+                conservative = True
+                return
+            if pending_tgt is not None:
+                visit(pending_tgt, depth + 1, None)
+                return
+            if cp['l_br']:
+                if cp['l_rel'] is None:
+                    conservative = True
+                    return
+                tgt = cur + 1 + cp['l_rel']
+                if tgt < 0 or tgt >= pair_count:
+                    conservative = True
+                    return
+                visit(cur + 1, depth + 1, tgt)
+                hi7 = (cp['lo'] >> 25) & 0x7F
+                if hi7 not in (0x20, 0x21):
+                    visit(cur + 1, depth + 1, None)
+                return
+            visit(cur + 1, depth + 1, None)
+
+        visit(s, 0, None)
+        u_reg, u_lanes = p['u_write']
+        l_reg, l_lanes = p['l_write']
+        same_overlap = (u_reg != 0 and u_reg == l_reg and (u_lanes & l_lanes) != 0)
+        p['upper_direct'] = (not conservative and not same_overlap and u_reg != 0 and
+                             (touched[u_reg] & u_lanes) == 0)
+        p['lower_direct'] = (not conservative and not same_overlap and l_reg != 0 and
+                             (touched[l_reg] & l_lanes) == 0)
+        p['flag_direct'] = (not conservative and not flag_hazard and not p['l_reads_flags'])
+        # Track whether this slot can immediately precede a branch (linearly or as a delay slot).
+        next_br = (s + 1 < pair_count and pairs[s + 1]['l_br'])
+        delay_to_br = False
+        if s > 0 and pairs[s - 1]['l_br']:
+            br = pairs[s - 1]
+            if br['l_rel'] is None:
+                delay_to_br = True  # JR/JALR can jump to a branch
+            else:
+                btgt = (s - 1) + 1 + br['l_rel']
+                if 0 <= btgt < pair_count and pairs[btgt]['l_br']:
+                    delay_to_br = True
+                if s + 1 < pair_count and pairs[s + 1]['l_br']:
+                    delay_to_br = True
+        p['next_is_branch'] = next_br or delay_to_br
+        p['prev_writes_vi'] = True  # Always use readBranchVi() on branches (1 check, 100% sound across jumps)
+
+    # Backward liveness for MAC/status flags (non-sticky gameplay mode)
+    live_in = [False] * pair_count
+    live_out = [False] * pair_count
+    succs = [[] for _ in range(pair_count)]
+    for s in range(pair_count):
+        p = pairs[s]
+        if p['e_bit']:
+            continue
+        if p['l_br']:
+            if p['l_rel'] is not None:
+                tgt = s + 1 + p['l_rel']
+                if 0 <= tgt < pair_count:
+                    succs[s].append(tgt)
+                hi7 = (p['lo'] >> 25) & 0x7F
+                if hi7 not in (0x20, 0x21) and s + 2 < pair_count:
+                    succs[s].append(s + 2)
+                if s + 1 < pair_count:
+                    succs[s].append(s + 1)
+            else:
+                if s + 1 < pair_count:
+                    succs[s].append(s + 1)
+        else:
+            if s + 1 < pair_count:
+                succs[s].append(s + 1)
+
+    changed = True
+    while changed:
+        changed = False
+        for s in range(pair_count - 1, -1, -1):
+            p = pairs[s]
+            out_v = any(live_in[nx] for nx in succs[s])
+            in_v = p['l_reads_flags'] or (out_v and not p['u_flags'])
+            if out_v != live_out[s] or in_v != live_in[s]:
+                live_out[s] = out_v
+                live_in[s] = in_v
+                changed = True
+
+    for s in range(pair_count):
+        p = pairs[s]
+        p['flag_dead'] = (p['u_flags'] and not live_out[s] and not p['e_bit'] and not p['l_br'])
+
+    # Track which (reg, lanes) can EVER be written via reserveVfWrite (non-direct)
+    non_direct_regs = [0] * 32
+    for s in range(pair_count):
+        p = pairs[s]
+        if p['u_write'][0] and not p['upper_direct']:
+            non_direct_regs[p['u_write'][0]] |= p['u_write'][1]
+        if p['l_write'][0] and not p['lower_direct']:
+            non_direct_regs[p['l_write'][0]] |= p['l_write'][1]
+
+    for s in range(pair_count):
+        p = pairs[s]
+        stall_reads = {}
+        for reg, lanes in p['u_reads'] + p['l_reads']:
+            if reg != 0 and (non_direct_regs[reg] & lanes):
+                stall_reads[reg] = stall_reads.get(reg, 0) | (lanes & non_direct_regs[reg])
+        p['vf_stall_reads'] = sorted(stall_reads.items())
+
+    return pairs[:pair_count]
+
+
+def emit_sse_store(dst_expr: str, val_expr: str, dest: int) -> str:
+    if dest == 0:
+        return ''
+    if dest == 0xF:
+        return f'_mm_storeu_ps({dst_expr}, {val_expr});'
+    mask = dest_to_sse_blend(dest)
+    return f'_mm_storeu_ps({dst_expr}, _mm_blend_ps(_mm_loadu_ps({dst_expr}), {val_expr}, {mask}));'
+
+
+def emit_upper_sse(p, indent: str):
+    hi = p['hi']
+    if p['u_nop']:
+        return [], [], False
+
+    dest = (hi >> 21) & 0xF
+    ft = (hi >> 16) & 0x1F
+    fs = (hi >> 11) & 0x1F
+    op = hi & 0x3F
+    bc = hi & 3
+
+    def bcast_ft():
+        return f'_mm_set1_ps(vf[{ft}][{bc}])'
+
+    def load_fs():
+        return f'_mm_loadu_ps(vf[{fs}])'
+
+    def load_ft():
+        return f'_mm_loadu_ps(vf[{ft}])'
+
+    def load_acc():
+        return '_mm_loadu_ps(acc)'
+
+    def load_i():
+        return '_mm_set1_ps(m_state.i)'
+
+    def load_q():
+        return '_mm_set1_ps(m_state.q)'
+
+    expr = None
+    to_acc = False
+    is_fmac_flags = p['u_flags']
+    write_reg = p['u_write'][0]
+
+    if op < 0x3C:
+        if 0x00 <= op <= 0x03: expr = f'_mm_add_ps({load_fs()}, {bcast_ft()})'
+        elif 0x04 <= op <= 0x07: expr = f'_mm_sub_ps({load_fs()}, {bcast_ft()})'
+        elif 0x08 <= op <= 0x0B: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {bcast_ft()}))'
+        elif 0x0C <= op <= 0x0F: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {bcast_ft()}))'
+        elif 0x10 <= op <= 0x13: expr = f'_mm_max_ps({load_fs()}, {bcast_ft()})'
+        elif 0x14 <= op <= 0x17: expr = f'_mm_min_ps({load_fs()}, {bcast_ft()})'
+        elif 0x18 <= op <= 0x1B: expr = f'_mm_mul_ps({load_fs()}, {bcast_ft()})'
+        elif op == 0x1C: expr = f'_mm_mul_ps({load_fs()}, {load_q()})'
+        elif op == 0x1D: expr = f'_mm_max_ps({load_fs()}, {load_i()})'
+        elif op == 0x1E: expr = f'_mm_mul_ps({load_fs()}, {load_i()})'
+        elif op == 0x1F: expr = f'_mm_min_ps({load_fs()}, {load_i()})'
+        elif op == 0x20: expr = f'_mm_add_ps({load_fs()}, {load_q()})'
+        elif op == 0x21: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
+        elif op == 0x22: expr = f'_mm_add_ps({load_fs()}, {load_i()})'
+        elif op == 0x23: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_i()}))'
+        elif op == 0x24: expr = f'_mm_sub_ps({load_fs()}, {load_q()})'
+        elif op == 0x25: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
+        elif op == 0x26: expr = f'_mm_sub_ps({load_fs()}, {load_i()})'
+        elif op == 0x27: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_i()}))'
+        elif op == 0x28: expr = f'_mm_add_ps({load_fs()}, {load_ft()})'
+        elif op == 0x29: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_ft()}))'
+        elif op == 0x2A: expr = f'_mm_mul_ps({load_fs()}, {load_ft()})'
+        elif op == 0x2B: expr = f'_mm_max_ps({load_fs()}, {load_ft()})'
+        elif op == 0x2C: expr = f'_mm_sub_ps({load_fs()}, {load_ft()})'
+        elif op == 0x2D: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_ft()}))'
+        elif op == 0x2F: expr = f'_mm_min_ps({load_fs()}, {load_ft()})'
+    else:
+        spec = (hi & 3) | ((hi >> 4) & 0x7C)
+        to_acc = True
+        if 0x00 <= spec <= 0x03: expr = f'_mm_add_ps({load_fs()}, {bcast_ft()})'
+        elif 0x04 <= spec <= 0x07: expr = f'_mm_sub_ps({load_fs()}, {bcast_ft()})'
+        elif 0x08 <= spec <= 0x0B: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {bcast_ft()}))'
+        elif 0x0C <= spec <= 0x0F: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {bcast_ft()}))'
+        elif 0x18 <= spec <= 0x1B: expr = f'_mm_mul_ps({load_fs()}, {bcast_ft()})'
+        elif spec == 0x1C: expr = f'_mm_mul_ps({load_fs()}, {load_q()})'
+        elif spec == 0x1D:
+            to_acc = False
+            expr = f'_mm_andnot_ps(_mm_set1_ps(-0.0f), {load_fs()})'
+        elif spec == 0x1E: expr = f'_mm_mul_ps({load_fs()}, {load_i()})'
+        elif spec == 0x20: expr = f'_mm_add_ps({load_fs()}, {load_q()})'
+        elif spec == 0x21: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
+        elif spec == 0x22: expr = f'_mm_add_ps({load_fs()}, {load_i()})'
+        elif spec == 0x23: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_i()}))'
+        elif spec == 0x24: expr = f'_mm_sub_ps({load_fs()}, {load_q()})'
+        elif spec == 0x25: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
+        elif spec == 0x26: expr = f'_mm_sub_ps({load_fs()}, {load_i()})'
+        elif spec == 0x27: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_i()}))'
+        elif spec == 0x28: expr = f'_mm_add_ps({load_fs()}, {load_ft()})'
+        elif spec == 0x29: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_ft()}))'
+        elif spec == 0x2A: expr = f'_mm_mul_ps({load_fs()}, {load_ft()})'
+        elif spec == 0x2C: expr = f'_mm_sub_ps({load_fs()}, {load_ft()})'
+        elif spec == 0x2D: expr = f'_mm_sub_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_ft()}))'
+
+    if expr is None:
+        # Rare upper op (CLIP, ITOF*, FTOI*, OPMULA, OPMSUB) -> exact execUpper
+        comp = []
+        commit = []
+        if write_reg != 0:
+            comp.append(f'{indent}const __m128 uSaved = _mm_loadu_ps(vf[{write_reg}]);')
+            comp.append(f'{indent}m_state.pc = {p["slot"] * 8}u;')
+            comp.append(f'{indent}execUpper(0x{hi:08x}u);')
+            comp.append(f'{indent}const __m128 uNew = _mm_loadu_ps(vf[{write_reg}]);')
+            comp.append(f'{indent}_mm_storeu_ps(vf[{write_reg}], uSaved);')
+            if p['upper_direct']:
+                commit.append(f'{indent}_mm_storeu_ps(vf[{write_reg}], uNew);')
+            else:
+                commit.append(f'{indent}float *uDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {write_reg}u, {p["u_write"][1]}u);')
+                commit.append(f'{indent}_mm_storeu_ps(uDst, uNew);')
+        else:
+            comp.append(f'{indent}m_state.pc = {p["slot"] * 8}u;')
+            comp.append(f'{indent}execUpper(0x{hi:08x}u);')
+        return comp, commit, False
+
+    comp = [f'{indent}const __m128 uRes = {expr};']
+    if is_fmac_flags:
+        if p['flag_dead']:
+            comp.append('#ifdef GRADIUS_VU1_EXACT_FLAGS')
+            comp.append(f'{indent}updateFlagsSse(uRes, {dest}u, {"true" if p["flag_direct"] else "false"});')
+            comp.append('#endif')
+        else:
+            comp.append(f'{indent}updateFlagsSse(uRes, {dest}u, {"true" if p["flag_direct"] else "false"});')
+
+    commit = []
+    if to_acc:
+        commit.append(f'{indent}{emit_sse_store("acc", "uRes", dest)}')
+    elif write_reg != 0:
+        if p['upper_direct']:
+            commit.append(f'{indent}{emit_sse_store(f"vf[{write_reg}]", "uRes", dest)}')
+        else:
+            commit.append(f'{indent}float *uDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {write_reg}u, {dest}u);')
+            commit.append(f'{indent}_mm_storeu_ps(uDst, uRes);')
+    return comp, commit, False
+
+
+def emit_lower_inline(p, indent: str):
+    lo = p['lo']
+    if p['i_bit']:
+        return [
+            f'{indent}{{ float immf; const uint32_t ibits = 0x{lo:08x}u; std::memcpy(&immf, &ibits, 4u); m_state.i = normalizeOperand(immf); }}'
+        ]
+    if p['l_nop']:
+        return []
+
+    hi7 = (lo >> 25) & 0x7F
+    dest = (lo >> 21) & 0xF
+    fs = (lo >> 11) & 0x1F
+    vit = (lo >> 16) & 0xF
+    vis = (lo >> 11) & 0xF
+    vid = (lo >> 6) & 0xF
+    imm11 = sign_ext(lo & 0x7FF, 11)
+    imm15 = ((lo >> 21) & 0xF) << 11 | (lo & 0x7FF)
+    imm12 = (((lo >> 21) & 1) << 11) | (lo & 0x7FF)
+    imm24 = lo & 0xFFFFFF
+    l_reg, l_lanes = p['l_write']
+    rec_vi = p['next_is_branch']
+
+    def vi_pre(r: int):
+        return [f'{indent}recordViWriteForBranch({r}u, vi[{r}]);'] if (rec_vi and r) else []
+
+    def store_lower_vf(val_expr: str):
+        if l_reg == 0 or dest == 0:
+            return []
+        if p['lower_direct']:
+            return [f'{indent}{emit_sse_store(f"vf[{l_reg}]", val_expr, dest)}']
+        return [
+            f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {l_reg}u, {dest}u);',
+            f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));',
+            f'{indent}{emit_sse_store("lDst", val_expr, dest)}',
+        ]
+
+    if hi7 == 0x00:  # LQ
+        lines = [f'{indent}const uint32_t addr = (static_cast<uint32_t>(static_cast<int32_t>(vi[{vis}] + ({imm11}))) * 16u) & dataMask;']
+        lines += store_lower_vf('_mm_loadu_ps(reinterpret_cast<const float *>(vuData + addr))')
+        return lines
+    if hi7 == 0x01:  # SQ
+        lines = [f'{indent}const uint32_t addr = (static_cast<uint32_t>(static_cast<int32_t>(vi[{vit}] + ({imm11}))) * 16u) & dataMask;']
+        lines.append(f'{indent}{emit_sse_store("reinterpret_cast<float *>(vuData + addr)", f"_mm_loadu_ps(vf[{fs}])", dest)}')
+        return lines
+    if hi7 == 0x04:  # ILW
+        lane = next((c for c in range(4) if dest & (8 >> c)), None)
+        if vit == 0 or lane is None:
+            return []
+        return [
+            f'{indent}{{ const uint32_t addr = (static_cast<uint32_t>(static_cast<int32_t>(vi[{vis}] + ({imm11}))) * 16u) & dataMask;',
+            f'{indent}  uint32_t w; std::memcpy(&w, vuData + addr + {lane * 4}u, 4u);',
+            f'{indent}  vi[{vit}] = static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)); }}',
+        ]
+    if hi7 == 0x05:  # ISW
+        lines = [
+            f'{indent}{{ const uint32_t addr = (static_cast<uint32_t>(static_cast<int32_t>(vi[{vis}] + ({imm11}))) * 16u) & dataMask;',
+            f'{indent}  const uint32_t w = static_cast<uint32_t>(static_cast<uint16_t>(vi[{vit}] & 0xFFFF));',
+        ]
+        for c in range(4):
+            if dest & (8 >> c):
+                lines.append(f'{indent}  std::memcpy(vuData + addr + {c * 4}u, &w, 4u);')
+        lines.append(f'{indent}}}')
+        return lines
+    if hi7 == 0x08:  # IADDIU
+        return (vi_pre(vit) + [f'{indent}vi[{vit}] = static_cast<int16_t>(vi[{vis}] + ({imm15}));']) if vit else []
+    if hi7 == 0x09:  # ISUBIU
+        return (vi_pre(vit) + [f'{indent}vi[{vit}] = static_cast<int16_t>(vi[{vis}] - ({imm15}));']) if vit else []
+    if hi7 == 0x10:  # FCEQ
+        return [f'{indent}vi[1] = ((m_state.clip & 0xFFFFFFu) == 0x{imm24:x}u) ? 1 : 0;']
+    if hi7 == 0x11:  # FCSET
+        return [f'{indent}queueFcset(0x{imm24:x}u);']
+    if hi7 == 0x12:  # FCAND
+        return [f'{indent}vi[1] = ((m_state.clip & 0x{imm24:x}u) != 0u) ? 1 : 0;']
+    if hi7 == 0x13:  # FCOR
+        return [f'{indent}vi[1] = ((m_state.clip | 0x{imm24:x}u) == 0xFFFFFFu) ? 1 : 0;']
+    if hi7 == 0x16:  # FSAND
+        return [f'{indent}vi[{vit}] = static_cast<int32_t>((m_state.status & 0xFFFu) & 0x{imm12:x}u);'] if vit else []
+    if hi7 == 0x1C:  # FCGET
+        return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.clip & 0xFFFu);'] if vit else []
+
+    if hi7 == 0x40:
+        lop = lo & 0x3F
+        if lop == 0x30:
+            return (vi_pre(vid) + [f'{indent}vi[{vid}] = static_cast<int16_t>(vi[{vis}] + vi[{vit}]);']) if vid else []
+        if lop == 0x31:
+            return (vi_pre(vid) + [f'{indent}vi[{vid}] = static_cast<int16_t>(vi[{vis}] - vi[{vit}]);']) if vid else []
+        if lop == 0x32:
+            imm5 = sign_ext((lo >> 6) & 0x1F, 5)
+            return (vi_pre(vit) + [f'{indent}vi[{vit}] = static_cast<int16_t>(vi[{vis}] + ({imm5}));']) if vit else []
+        if lop == 0x34:
+            return (vi_pre(vid) + [f'{indent}vi[{vid}] = vi[{vis}] & vi[{vit}];']) if vid else []
+        if lop == 0x35:
+            return (vi_pre(vid) + [f'{indent}vi[{vid}] = vi[{vis}] | vi[{vit}];']) if vid else []
+        if lop >= 0x3C:
+            spec = (lo & 3) | ((lo >> 4) & 0x7C)
+            if spec == 0x30:  # MOVE
+                return store_lower_vf(f'_mm_loadu_ps(vf[{fs}])')
+            if spec == 0x31:  # MR32
+                return store_lower_vf(f'_mm_shuffle_ps(_mm_loadu_ps(vf[{fs}]), _mm_loadu_ps(vf[{fs}]), _MM_SHUFFLE(0, 3, 2, 1))')
+            if spec == 0x34:  # LQI
+                lines = vi_pre(vis) + [f'{indent}{{ const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}])) * 16u) & dataMask;']
+                if vis:
+                    lines.append(f'{indent}  vi[{vis}] = static_cast<int16_t>(vi[{vis}] + 1);')
+                lines += [f'  {l}' for l in store_lower_vf('_mm_loadu_ps(reinterpret_cast<const float *>(vuData + addr))')]
+                lines.append(f'{indent}}}')
+                return lines
+            if spec == 0x35:  # SQI
+                lines = vi_pre(vit) + [f'{indent}{{ const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(vi[{vit}])) * 16u) & dataMask;']
+                lines.append(f'{indent}  {emit_sse_store("reinterpret_cast<float *>(vuData + addr)", f"_mm_loadu_ps(vf[{fs}])", dest)}')
+                if vit:
+                    lines.append(f'{indent}  vi[{vit}] = static_cast<int16_t>(vi[{vit}] + 1);')
+                lines.append(f'{indent}}}')
+                return lines
+            if spec == 0x36:  # LQD
+                lines = vi_pre(vis) + [f'{indent}{{']
+                if vis:
+                    lines.append(f'{indent}  vi[{vis}] = static_cast<int16_t>(vi[{vis}] - 1);')
+                lines.append(f'{indent}  const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}])) * 16u) & dataMask;')
+                lines += [f'  {l}' for l in store_lower_vf('_mm_loadu_ps(reinterpret_cast<const float *>(vuData + addr))')]
+                lines.append(f'{indent}}}')
+                return lines
+            if spec == 0x37:  # SQD
+                lines = vi_pre(vit) + [f'{indent}{{']
+                if vit:
+                    lines.append(f'{indent}  vi[{vit}] = static_cast<int16_t>(vi[{vit}] - 1);')
+                lines.append(f'{indent}  const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(vi[{vit}])) * 16u) & dataMask;')
+                lines.append(f'{indent}  {emit_sse_store("reinterpret_cast<float *>(vuData + addr)", f"_mm_loadu_ps(vf[{fs}])", dest)}')
+                lines.append(f'{indent}}}')
+                return lines
+            if spec == 0x3C:  # MTIR
+                fsf = (lo >> 21) & 3
+                if vit == 0:
+                    return []
+                return vi_pre(vit) + [
+                    f'{indent}{{ uint32_t bits; std::memcpy(&bits, &vf[{fs}][{fsf}], 4u);',
+                    f'{indent}  vi[{vit}] = static_cast<int32_t>(static_cast<int16_t>(bits & 0xFFFFu)); }}',
+                ]
+            if spec == 0x3D:  # MFIR
+                lines = [
+                    f'{indent}{{ const uint32_t bits = static_cast<uint32_t>(static_cast<int32_t>(static_cast<int16_t>(vi[{vis}])));',
+                    f'{indent}  float fv; std::memcpy(&fv, &bits, 4u);',
+                ]
+                lines += [f'  {l}' for l in store_lower_vf('_mm_set1_ps(fv)')]
+                lines.append(f'{indent}}}')
+                return lines
+            if spec == 0x3E:  # ILWR
+                lane = next((c for c in range(4) if dest & (8 >> c)), None)
+                if vit == 0 or lane is None:
+                    return []
+                return [
+                    f'{indent}{{ const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}])) * 16u) & dataMask;',
+                    f'{indent}  uint32_t w; std::memcpy(&w, vuData + addr + {lane * 4}u, 4u);',
+                    f'{indent}  vi[{vit}] = static_cast<int32_t>(static_cast<int16_t>(w & 0xFFFFu)); }}',
+                ]
+            if spec == 0x3F:  # ISWR
+                lines = [
+                    f'{indent}{{ const uint32_t addr = (static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}])) * 16u) & dataMask;',
+                    f'{indent}  const uint32_t w = static_cast<uint32_t>(static_cast<uint16_t>(vi[{vit}] & 0xFFFF));',
+                ]
+                for c in range(4):
+                    if dest & (8 >> c):
+                        lines.append(f'{indent}  std::memcpy(vuData + addr + {c * 4}u, &w, 4u);')
+                lines.append(f'{indent}}}')
+                return lines
+            if spec == 0x68:  # XTOP
+                return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.top & 0x3FFu);'] if vit else []
+            if spec == 0x69:  # XITOP
+                return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.itop & 0x3FFu);'] if vit else []
+
+    # Fallback to execLower for DIV/SQRT/RSQRT/WAITQ/XGKICK/EFU/R*/etc.
+    lines = [f'{indent}m_state.pc = {p["slot"] * 8}u;']
+    if l_reg != 0 and not p['lower_direct']:
+        lines.append(f'{indent}const __m128 lSaved = _mm_loadu_ps(vf[{l_reg}]);')
+        lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u);')
+        lines.append(f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, m_cycle, {l_reg}u, {l_lanes}u);')
+        lines.append(f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));')
+        lines.append(f'{indent}_mm_storeu_ps(vf[{l_reg}], lSaved);')
+    else:
+        lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u);')
+    return lines
+
+
+def emit_pair_body(p, indent: str, emit_branch_eval: bool = False):
+    lines = []
+    lo = p['lo']
+    hi7 = (lo >> 25) & 0x7F
+    is_fdiv_op = (not p['i_bit'] and hi7 == 0x40 and (lo & 0x3F) >= 0x3C and
+                  ((lo & 3) | ((lo >> 4) & 0x7C)) in (0x38, 0x39, 0x3A, 0x3B))
+    is_efu_op = (not p['i_bit'] and hi7 == 0x40 and (lo & 0x3F) >= 0x3C and
+                 (((lo & 3) | ((lo >> 4) & 0x7C)) in (0x64, 0x7B) or
+                  0x70 <= ((lo & 3) | ((lo >> 4) & 0x7C)) <= 0x7D))
+    is_xgkick = (not p['i_bit'] and hi7 == 0x40 and (lo & 0x3F) >= 0x3C and
+                 ((lo & 3) | ((lo >> 4) & 0x7C)) == 0x6C)
+    if p['vf_stall_reads']:
+        terms = ' | '.join(f'(masks.pendingVf[{r}] & 0x{l * 0x1111:04x}u)' for r, l in p['vf_stall_reads'])
+        lines.append(f'{indent}{{ const unsigned vfHz = {terms}; if (__builtin_expect(vfHz != 0u, 0)) stallVf(vfHz); }}')
+    if is_fdiv_op:
+        lines.append(f'{indent}if (__builtin_expect(m_fdiv.valid, 0)) stallUntil(m_fdiv.readyCycle);')
+    if is_efu_op:
+        lines.append(f'{indent}if (__builtin_expect(masks.efu != 0u, 0)) stallEfu();')
+    if is_xgkick:
+        lines.append(f'{indent}if (__builtin_expect(m_xgkick.active, 0)) stallXgkick();')
+
+    u_comp, u_commit, _ = emit_upper_sse(p, indent)
+    if emit_branch_eval:
+        lines += u_comp
+        lines += u_commit
+    else:
+        l_lines = emit_lower_inline(p, indent)
+        lines += u_comp
+        lines += l_lines
+        lines += u_commit
+
+    lines.append(f'{indent}FAST_ADVANCE();')
+    return lines
+
+
+def emit_program_lambda(prog_hash: int, pairs: list):
+    n = len(pairs)
+    out = []
+    out.append(f'    auto runRecompiled_{prog_hash:016x} = [&]() __attribute__((noinline)) -> bool {{')
+    out.append('        if (dataSize < 16u || (dataSize & (dataSize - 1u)) != 0u) return false;')
+    out.append('        const uint32_t dataMask = static_cast<uint32_t>(dataSize - 16u);')
+    out.append('        auto &masks = vuMasks(this);')
+    out.append('        float (*const vf)[4] = m_state.vf;')
+    out.append('        int32_t *const vi = m_state.vi;')
+    out.append('        float *const acc = m_state.acc;')
+    out.append('        uint32_t executed = 0u;')
+    out.append('        uint32_t targetSlot = m_state.pc >> 3;')
+    out.append('        auto advanceSlow = [&]() __attribute__((noinline)) {')
+    out.append('            commitReadyPipelines();')
+    out.append('            if (m_xgkick.active) progressXgkick();')
+    out.append('        };')
+    out.append('        auto stallUntil = [&](uint64_t readyCycle) __attribute__((noinline)) {')
+    out.append('            while (m_cycle < readyCycle) {')
+    out.append('                ++m_cycle;')
+    out.append('                commitReadyPipelines();')
+    out.append('                if (m_xgkick.active) progressXgkick();')
+    out.append('            }')
+    out.append('        };')
+    out.append('        auto stallVf = [&](unsigned hz) __attribute__((noinline)) {')
+    out.append('            const unsigned rel = ((hz | (hz << 16)) >> (4u * (m_cycle & 3u))) & 0xffffu;')
+    out.append('            const uint64_t tgt = m_cycle + (31u - static_cast<unsigned>(__builtin_clz(rel))) / 4u;')
+    out.append('            stallUntil(tgt);')
+    out.append('        };')
+    out.append('        auto stallEfu = [&]() __attribute__((noinline)) {')
+    out.append('            while (masks.efu != 0u) {')
+    out.append('                ++m_cycle;')
+    out.append('                commitReadyPipelines();')
+    out.append('                if (m_xgkick.active) progressXgkick();')
+    out.append('            }')
+    out.append('        };')
+    out.append('        auto stallXgkick = [&]() __attribute__((noinline)) {')
+    out.append('            while (m_xgkick.active) {')
+    out.append('                ++m_cycle;')
+    out.append('                commitReadyPipelines();')
+    out.append('                progressXgkick();')
+    out.append('            }')
+    out.append('        };')
+    out.append('        auto updateFlagsSse = [&](__m128 v, uint8_t dest, bool directFlag) {')
+    out.append('            alignas(16) float tmp[4];')
+    out.append('            _mm_store_ps(tmp, v);')
+    out.append('            uint32_t mac = 0u, status = 0u;')
+    out.append('            for (int c = 0; c < 4; ++c) {')
+    out.append('                if (!(dest & (8u >> c))) continue;')
+    out.append('                uint32_t bits; std::memcpy(&bits, &tmp[c], 4u);')
+    out.append('                const uint32_t sign = (bits >> 31) & 1u;')
+    out.append('                const uint32_t exp = (bits >> 23) & 0xFFu;')
+    out.append('                const uint32_t frac = bits & 0x7FFFFFu;')
+    out.append('                const bool isZero = (exp == 0u);')
+    out.append('                if (isZero && frac != 0u) { mac |= (1u << (11 - c)); status |= 4u; }')
+    out.append('                if (isZero) { mac |= (1u << (3 - c)); status |= 1u; }')
+    out.append('                if (sign) { mac |= (1u << (7 - c)); status |= 2u; }')
+    out.append('                if (exp == 0xFFu) { mac |= (1u << (15 - c)); status |= 8u; }')
+    out.append('            }')
+    out.append('            if (directFlag) {')
+    out.append('                m_state.mac = mac;')
+    out.append('                const uint32_t cur = status & 0xFu;')
+    out.append('                m_state.status = (m_state.status & 0xFF0u) | cur | (cur << 6);')
+    out.append('            } else {')
+    out.append('                auto &entry = m_flagPipeline[masks.flagSlot(m_cycle)];')
+    out.append('                entry.mac = mac; entry.status = status; entry.extraSticky = 0u;')
+    out.append('                entry.writesMac = true; entry.writesStatus = true;')
+    out.append('            }')
+    out.append('        };')
+    out.append('#define FAST_ADVANCE() do { \\')
+    out.append('            ++m_cycle; ++executed; \\')
+    out.append('            uint32_t dueWord; std::memcpy(&dueWord, masks.due.data(), 4u); \\')
+    out.append('            if (__builtin_expect((dueWord | masks.efu | masks.vi | static_cast<uint32_t>(m_fdiv.valid) | static_cast<uint32_t>(m_xgkick.active)) != 0u, 0)) \\')
+    out.append('                advanceSlow(); \\')
+    out.append('        } while (0)')
+    out.append('        goto dispatch_target;')
+    out.append('')
+
+    for s in range(n):
+        p = pairs[s]
+        out.append(f'L_{s:04x}:')
+        if p['e_bit']:
+            out.append('        {')
+            out.append('            {')
+            out += emit_pair_body(p, '                ')
+            out.append('            }')
+            if s + 1 < n:
+                out.append('            {')
+                out += emit_pair_body(pairs[s + 1], '                ')
+                out.append('            }')
+            out.append(f'            m_state.pc = {(s + 2) * 8}u;')
+            out.append('            programEnded = true;')
+            out.append('            return true;')
+            out.append('        }')
+            continue
+
+        if p['l_br']:
+            lo = p['lo']
+            hi7 = (lo >> 25) & 0x7F
+            vit = (lo >> 16) & 0xF
+            vis = (lo >> 11) & 0xF
+            out.append('        {')
+            rd_it = f'readBranchVi({vit}u)' if p['prev_writes_vi'] else f'vi[{vit}]'
+            rd_is = f'readBranchVi({vis}u)' if p['prev_writes_vi'] else f'vi[{vis}]'
+            if hi7 == 0x20:
+                out.append('            const bool taken = true;')
+            elif hi7 == 0x21:
+                out.append('            const bool taken = true;')
+                if vit:
+                    out.append(f'            vi[{vit}] = {s + 2};')
+            elif hi7 == 0x24:
+                out.append(f'            const uint32_t jTarget = static_cast<uint32_t>(static_cast<uint16_t>({rd_is})) & 0x7FFu;')
+            elif hi7 == 0x25:
+                out.append(f'            const uint32_t jTarget = static_cast<uint32_t>(static_cast<uint16_t>({rd_is})) & 0x7FFu;')
+                if vit:
+                    out.append(f'            vi[{vit}] = {s + 2};')
+            elif hi7 == 0x28:
+                out.append(f'            const bool taken = (static_cast<int16_t>({rd_it}) == static_cast<int16_t>({rd_is}));')
+            elif hi7 == 0x29:
+                out.append(f'            const bool taken = (static_cast<int16_t>({rd_it}) != static_cast<int16_t>({rd_is}));')
+            elif hi7 == 0x2C:
+                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) < 0);')
+            elif hi7 == 0x2D:
+                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) > 0);')
+            elif hi7 == 0x2E:
+                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) <= 0);')
+            elif hi7 == 0x2F:
+                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) >= 0);')
+            if p['prev_writes_vi']:
+                out.append('            m_viBranchBackupValid = false;')
+
+            out.append('            {')
+            out += emit_pair_body(p, '                ', emit_branch_eval=True)
+            out.append('            }')
+            if s + 1 < n:
+                out.append('            {')
+                out += emit_pair_body(pairs[s + 1], '                ')
+                out.append('            }')
+
+            if hi7 in (0x24, 0x25):
+                out.append('            if (__builtin_expect(executed >= maxCycles, 0)) { m_state.pc = jTarget * 8u; return true; }')
+                out.append('            targetSlot = jTarget;')
+                out.append('            goto dispatch_target;')
+            else:
+                tgt = s + 1 + p['l_rel']
+                if 0 <= tgt < n:
+                    clear_tgt = '' if pairs[tgt]['l_br'] else 'm_viBranchBackupValid = false; '
+                    clear_ft = '' if (s + 2 < n and pairs[s + 2]['l_br']) else 'm_viBranchBackupValid = false; '
+                    if hi7 in (0x20, 0x21):
+                        if tgt <= s:
+                            out.append(f'            if (__builtin_expect(executed >= maxCycles, 0)) {{ m_state.pc = {tgt * 8}u; return true; }}')
+                        out.append(f'            {clear_tgt}goto L_{tgt:04x};')
+                    else:
+                        if tgt <= s:
+                            out.append(f'            if (taken) {{ if (__builtin_expect(executed >= maxCycles, 0)) {{ m_state.pc = {tgt * 8}u; return true; }} {clear_tgt}goto L_{tgt:04x}; }}')
+                        else:
+                            out.append(f'            if (taken) {{ {clear_tgt}goto L_{tgt:04x}; }}')
+                        if s + 2 < n:
+                            out.append(f'            {clear_ft}goto L_{s + 2:04x};')
+                        else:
+                            out.append(f'            m_state.pc = {(s + 2) * 8}u; return false;')
+                else:
+                    out.append(f'            m_state.pc = {tgt * 8}u; return false;')
+            out.append('        }')
+            continue
+
+        out.append('        {')
+        out += emit_pair_body(p, '            ')
+        out.append('        }')
+
+    out.append(f'        m_state.pc = {n * 8}u;')
+    out.append('        return false;')
+    out.append('dispatch_target:')
+    out.append('        switch (targetSlot) {')
+    for s in range(n):
+        clr = '' if pairs[s]['l_br'] else 'm_viBranchBackupValid = false; '
+        out.append(f'        case 0x{s:04x}u: {clr}goto L_{s:04x};')
+    out.append('        default: m_state.pc = targetSlot * 8u; return false;')
+    out.append('        }')
+    out.append('#undef FAST_ADVANCE')
+    out.append('    };')
+    return '\n'.join(out)
+
+
+def generate_snippet(captures):
+    programs = {}
+    for cap_path in captures:
+        raw = Path(cap_path).read_bytes()
+        n_samples = len(raw) // SAMPLE_SIZE
+        for i in range(n_samples):
+            off = i * SAMPLE_SIZE + CODE_OFF
+            code = raw[off : off + 16384]
+            # Hash only up to the last non-zero instruction pair so leftover
+            # bytes from earlier scenes in upper VU1 code memory still match!
+            last_nz = 0
+            for s in range(2048):
+                if code[s * 8 : s * 8 + 8] != b'\x00' * 8:
+                    last_nz = s
+            active_bytes = (last_nz + 1) * 8
+            h = fnv1a64(code[:active_bytes])
+            if (active_bytes, h) not in programs:
+                programs[(active_bytes, h)] = code
+
+    if not programs:
+        return ''
+
+    ordered = sorted(programs.items(), key=lambda kv: (kv[0][0], kv[0][1]))
+    parts = ['    // Static whole-microprogram SSE4.1 recompiled VU1 fast path']
+    for idx, ((active_bytes, h), code) in enumerate(ordered, 1):
+        pairs = analyze_program(code)
+        parts.append(emit_program_lambda(h, pairs))
+        parts.append('')
+
+    max_bytes = max(ab for (ab, _), _ in ordered)
+    parts.append(f'    if (m_unit == Unit::VU1 && vuCode && codeSize >= {max_bytes}u && !(m_state.pc & 7u)) {{')
+    parts.append('        static thread_local const VU1Interpreter *s_rcOwner = nullptr;')
+    parts.append('        static thread_local uint64_t s_rcRev = 0u;')
+    parts.append('        static thread_local int s_rcMatch = 0;')
+    parts.append('        const uint64_t rcRev = gradiusCodeRevision.load(std::memory_order_relaxed);')
+    parts.append('        if (s_rcOwner != this || s_rcRev != rcRev) {')
+    parts.append('            uint64_t h = 14695981039346656037ull;')
+    parts.append('            int match = 0;')
+    prev_b = 0
+    for idx, ((active_bytes, h), _) in enumerate(ordered, 1):
+        if active_bytes > prev_b:
+            parts.append(f'            for (size_t i = {prev_b}u; i < {active_bytes}u; ++i) h = (h ^ vuCode[i]) * 1099511628211ull;')
+            prev_b = active_bytes
+        parts.append(f'            if (h == 0x{h:016x}ull) match = {idx};')
+    parts.append('            s_rcOwner = this; s_rcRev = rcRev; s_rcMatch = match;')
+    parts.append('        }')
+    parts.append('        bool rcHandled = false;')
+    parts.append('        switch (s_rcMatch) {')
+    for idx, ((_, h), _) in enumerate(ordered, 1):
+        parts.append(f'        case {idx}: rcHandled = runRecompiled_{h:016x}(); break;')
+    parts.append('        default: break;')
+    parts.append('        }')
+    parts.append('        if (rcHandled) goto finished;')
+    parts.append('    }')
+    return '\n'.join(parts) + '\n'
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('output')
+    ap.add_argument('captures', nargs='+')
+    args = ap.parse_args()
+    snippet = generate_snippet(args.captures)
+    Path(args.output).write_text(snippet)
+    print(f'Generated recompiled VU1 snippet ({len(snippet)} bytes) into {args.output}')
+
+
+if __name__ == '__main__':
+    main()
