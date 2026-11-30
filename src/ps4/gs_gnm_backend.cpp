@@ -162,6 +162,7 @@ GSPs4GnmBackend *g_activeGnmBackend = nullptr;
 
 class GSPs4GnmBackend final : public GSRasterBackend {
   static constexpr size_t kAlign = 0x200000;
+  static constexpr unsigned kFbCount = 3u;
   static constexpr size_t kFbStride =
       (kScreenW * kScreenH * 4 + kAlign - 1) & ~(kAlign - 1);
   static constexpr unsigned kSceneSlots = 4u;
@@ -169,7 +170,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   static constexpr size_t kDcbSlotBytes = 0x1000u; // 4 KiB per DCB slot
   static constexpr size_t kMovieBufBytes = 2u << 20; // 2 MiB for linear RGBA FMV
   static constexpr size_t kTotalBytes =
-      2 * kFbStride + kVramSize + kLutsSize + kSceneSlots * kSceneSlotSize + kMovieBufBytes + kAlign;
+      kFbCount * kFbStride + kVramSize + kLutsSize + kSceneSlots * kSceneSlotSize + kMovieBufBytes + kAlign;
 
   mutable std::mutex mutex_;
   int handle_ = -1;
@@ -195,7 +196,9 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   uint64_t clutGen_ = 1u;
 
   // Per-frame staging lists (8x8 tile binning)
+  struct PrimBBox { uint8_t tx0, ty0, tx1, ty1; };
   std::vector<GpuPrim> prims_;
+  std::vector<PrimBBox> bboxes_;
   std::vector<uint32_t> tileCounts_;
   std::vector<uint32_t> tileOffsets_;
   std::vector<uint32_t> tileCursor_;
@@ -278,8 +281,8 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     memset(mapping_, 0, kTotalBytes);
 
     auto *base = static_cast<uint8_t *>(mapping_);
-    void *buffers[2] = {base, base + kFbStride};
-    vramPtr_ = base + 2 * kFbStride;
+    void *buffers[kFbCount] = {base, base + kFbStride, base + 2 * kFbStride};
+    vramPtr_ = base + kFbCount * kFbStride;
     lutsPtr_ = vramPtr_ + kVramSize;
     for (unsigned i = 0; i < kSceneSlots; ++i)
       sceneSlot_[i] = lutsPtr_ + kLutsSize + i * kSceneSlotSize;
@@ -367,6 +370,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
 #endif
 
     prims_.reserve(kMaxPrims);
+    bboxes_.reserve(kMaxPrims);
     tileCounts_.resize(kNumTiles);
     tileOffsets_.resize(kNumTiles);
     tileCursor_.resize(kNumTiles);
@@ -374,7 +378,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
 
     OrbisVideoOutBufferAttribute attr{};
     sceVideoOutSetBufferAttribute(&attr, 0x80000000, 1, 0, kScreenW, kScreenH, kScreenW);
-    if (sceVideoOutRegisterBuffers(handle_, 0, buffers, 2, &attr) != 0)
+    if (sceVideoOutRegisterBuffers(handle_, 0, buffers, kFbCount, &attr) != 0)
       return false;
 
     initialized_ = true;
@@ -383,8 +387,8 @@ class GSPs4GnmBackend final : public GSRasterBackend {
 
   bool binSceneLocked(uint8_t *scene) {
     std::fill(tileCounts_.begin(), tileCounts_.end(), 0u);
-    struct PrimBBox { uint8_t tx0, ty0, tx1, ty1; };
-    std::vector<PrimBBox> bboxes(prims_.size());
+    bboxes_.resize(prims_.size());
+    auto &bboxes = bboxes_;
     for (size_t i = 0; i < prims_.size(); ++i) {
       const auto &p = prims_[i];
       const uint32_t kind = (p.clutAndPsm >> 30) & 3u;
@@ -940,18 +944,17 @@ public:
     prims_.push_back(gp);
   }
 
-  void Flush() override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    flushRasterOnlyLocked();
-  }
+  void Flush() override {}
 
   void TextureFlush() override {
     // Textures are read directly from live VRAM on GPU; no CPU page cache to invalidate.
   }
 
-  void Sync(GSSyncReason) override {
-    std::lock_guard<std::mutex> lock(mutex_);
-    flushRasterOnlyLocked();
+  void Sync(GSSyncReason reason) override {
+    if (reason == GSSyncReason::Reset) {
+      std::lock_guard<std::mutex> lock(mutex_);
+      flushRasterOnlyLocked();
+    }
   }
 
   PresentationFrame Present(const GSPresentationRequest &req) override {
@@ -961,7 +964,7 @@ public:
       return out;
 
     const uint32_t seq = ++flipSequence_;
-    const unsigned fbSlot = (seq - 1u) % 2u;
+    const unsigned fbSlot = (seq - 1u) % kFbCount;
     uint8_t *scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
 
     const bool hasPrims = !prims_.empty() && binSceneLocked(scene);
@@ -1032,23 +1035,26 @@ public:
     clutPool_.clear();
     lastClutGen_ = 0;
 
-    // Release mutex while waiting for VideoOut flip so the EE thread can
-    // keep submitting the next frame's primitives in parallel.
+    // Triple-buffered pipelined flip: only wait for flip (seq - 1) so the GPU
+    // can stay 1 frame ahead without quantizing 17-18ms frames down to 30 FPS.
     const int videoHandle = handle_;
     const uint32_t sourceFbp = lastFbp_;
     lock.unlock();
 
-    for (unsigned i = 0; i < 15000; ++i) {
-      OrbisVideoOutFlipStatus st{};
-      if (sceVideoOutGetFlipStatus(videoHandle, &st) == 0 && st.flipArg == seq) {
-        out.width = kGameW;
-        out.height = kGameH;
-        out.displayFbp = fbp;
-        out.sourceFbp = sourceFbp;
-        return out;
+    if (seq > 1u) {
+      const uint32_t waitSeq = seq - 1u;
+      for (unsigned i = 0; i < 15000; ++i) {
+        OrbisVideoOutFlipStatus st{};
+        if (sceVideoOutGetFlipStatus(videoHandle, &st) == 0 && st.flipArg >= waitSeq) {
+          break;
+        }
+        sceKernelUsleep(200);
       }
-      sceKernelUsleep(200);
     }
+    out.width = kGameW;
+    out.height = kGameH;
+    out.displayFbp = fbp;
+    out.sourceFbp = sourceFbp;
     return out;
   }
 
@@ -1061,7 +1067,7 @@ public:
       return false;
 
     const uint32_t seq = ++flipSequence_;
-    const unsigned fbSlot = (seq - 1u) % 2u;
+    const unsigned fbSlot = (seq - 1u) % kFbCount;
     memcpy(movieBuf_, rgba, bytes);
 
     uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
@@ -1106,11 +1112,14 @@ public:
     const int videoHandle = handle_;
     lock.unlock();
 
-    for (unsigned i = 0; i < 15000; ++i) {
-      OrbisVideoOutFlipStatus st{};
-      if (sceVideoOutGetFlipStatus(videoHandle, &st) == 0 && st.flipArg == seq)
-        return true;
-      sceKernelUsleep(200);
+    if (seq > 1u) {
+      const uint32_t waitSeq = seq - 1u;
+      for (unsigned i = 0; i < 15000; ++i) {
+        OrbisVideoOutFlipStatus st{};
+        if (sceVideoOutGetFlipStatus(videoHandle, &st) == 0 && st.flipArg >= waitSeq)
+          return true;
+        sceKernelUsleep(200);
+      }
     }
     return true;
   }
