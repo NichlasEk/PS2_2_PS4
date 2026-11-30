@@ -1,0 +1,161 @@
+--- gs_cpu_backend.cpp
++++ gs_cpu_backend.cpp
+@@ -14,6 +14,8 @@
+ #include <string>
+ #if defined(__ARM_NEON)
+ #include <arm_neon.h>
++#elif defined(__SSE4_1__)
++#include <immintrin.h>
+ #endif
+ #include <condition_variable>
+ #include <functional>
+@@ -544,6 +546,29 @@
+         const uint32x4_t rounded = vreinterpretq_u32_s32(vcvtaq_s32_f32(vfmaq_n_f32(top, vsubq_f32(bottom, top), fy)));
+         const uint8x8_t packed = vmovn_u16(vcombine_u16(vmovn_u32(rounded), vdup_n_u16(0)));
+         return vget_lane_u32(vreinterpret_u32_u8(packed), 0);
++#elif defined(__SSE4_1__)
++        auto channels = [](uint32_t pixel) {
++            return _mm_cvtepi32_ps(_mm_cvtepu8_epi32(_mm_cvtsi32_si128(pixel)));
++        };
++        const __m128 a = channels(c00), b = channels(c10), c = channels(c01), d = channels(c11);
++        const __m128 wx = _mm_set1_ps(fx);
++        const __m128 wy = _mm_set1_ps(fy);
++#ifdef __FMA__
++        const __m128 top = _mm_fmadd_ps(_mm_sub_ps(b, a), wx, a);
++        const __m128 bottom = _mm_fmadd_ps(_mm_sub_ps(d, c), wx, c);
++        const __m128 color = _mm_fmadd_ps(_mm_sub_ps(bottom, top), wy, top);
++#else
++        const __m128 top = _mm_add_ps(a, _mm_mul_ps(_mm_sub_ps(b, a), wx));
++        const __m128 bottom = _mm_add_ps(c, _mm_mul_ps(_mm_sub_ps(d, c), wx));
++        const __m128 color = _mm_add_ps(top, _mm_mul_ps(_mm_sub_ps(bottom, top), wy));
++#endif
++        // lround ties upward for these nonnegative channels. Comparing the
++        // fraction avoids rounding up a float immediately below a half.
++        const __m128i whole = _mm_cvttps_epi32(color);
++        const __m128 frac = _mm_sub_ps(color, _mm_cvtepi32_ps(whole));
++        const __m128i rounded = _mm_sub_epi32(whole, _mm_castps_si128(_mm_cmpge_ps(frac, _mm_set1_ps(0.5f))));
++        const __m128i words = _mm_packus_epi32(rounded, rounded);
++        return static_cast<uint32_t>(_mm_cvtsi128_si32(_mm_packus_epi16(words, words)));
+ #else
+         uint32_t out = 0u;
+         for (uint32_t shift = 0; shift < 32u; shift += 8u)
+@@ -665,19 +683,18 @@
+         return GSInternal::clampU8(static_cast<int>(dst) + ((delta * static_cast<int>(factor)) / 255));
+     }
+ 
+-    uint32_t countNonBlackPixels(const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
+-    {
+-        uint32_t count = 0u;
++    bool hasVisibleColor(const std::vector<uint8_t> &pixels, uint32_t width, uint32_t height)
++    {
+         for (uint32_t y = 0; y < height; ++y)
+         {
+             const uint8_t *row = pixels.data() + y * kHostFrameWidth * 4u;
+             for (uint32_t x = 0; x < width; ++x)
+             {
+                 if (row[x * 4u] != 0u || row[x * 4u + 1u] != 0u || row[x * 4u + 2u] != 0u)
+-                    ++count;
++                    return true;
+             }
+         }
+-        return count;
++        return false;
+     }
+ }
+ 
+@@ -1795,7 +1812,7 @@
+ {
+     // Presentation shows whatever has been drawn; holding the host thread until the guest's backlog
+     // drains would only stall the window.
+-    if (m_async && reason == GSSyncReason::Presentation)
++    if (m_async && (reason == GSSyncReason::Presentation || reason == GSSyncReason::Finish))
+         return;
+     WaitForQueue();
+     SyncNow(reason);
+@@ -2461,6 +2478,8 @@
+ 
+ __attribute__((always_inline)) inline bool GSCpuBackend::WritePixel(const PixelPipeline &pipe, int x, int y, int z, uint8_t r, uint8_t g, uint8_t b, uint8_t a, uint8_t fog)
+ {
++    if (pipe.fpsm == GS_PSM_CT32 && pipe.zpsm == GS_PSM_Z16S)
++        return WritePixelFor<GS_PSM_CT32, GS_PSM_Z16S>(pipe, x, y, z, r, g, b, a, fog);
+     return WritePixelFor<kAnyTarget, kAnyTarget>(pipe, x, y, z, r, g, b, a, fog);
+ }
+ 
+@@ -3869,6 +3888,32 @@
+             writeDirectPixel(m_uploadCarry.data());
+         }
+ 
++        // Movie tiles and other RGBA uploads arrive as runs in a row. Within
++        // a run the layout and cache page coverage need resolving only once.
++        if (dpsm == GS_PSM_CT32)
++        {
++            while (m_transferState.direction == 0u && sizeBytes - offset >= 4u)
++            {
++                const uint32_t count = std::min({(sizeBytes - offset) / 4u, rrw - column,
++                                                 m_transferState.totalPixels - m_transferState.copiedPixels});
++                const uint32_t x = m_transferState.x, y = m_transferState.y;
++                uint32_t livePage;
++                if (m_texturePageCache.LivePage(livePage) &&
++                    spanHasPage(pageSpan(dbp, dbw, dpsm, x, y, x + count - 1u, y),
++                                livePage / GSMem::TexturePageCache::kPageSize))
++                    m_texturePageCache.Snapshot(m_vram);
++                for (uint32_t i = 0; i < count; ++i)
++                {
++                    const auto dest = GSMem::TargetOffset<GSMem::C32>(dbp, dbw, x + i, y);
++                    std::memcpy(m_vram + dest, data + offset + 4u * i, 4u);
++                }
++                // Keep the last pixel's coordinates on completion, just like
++                // advancing one pixel at a time.
++                m_transferState.x = x + count - 1u;
++                offset += 4u * count;
++                advancePixel(count);
++            }
++        }
+         while (m_transferState.direction == 0u && sizeBytes - offset >= bytesPerPixel)
+         {
+             writeDirectPixel(data + offset);
+@@ -4128,6 +4173,26 @@
+     const uint32_t fbw = frame.fbw ? frame.fbw : kHostFrameWidth / 64u;
+     const uint32_t bytesPerPixel = (frame.psm == GS_PSM_CT16 || frame.psm == GS_PSM_CT16S) ? 2u : 4u;
+     const uint32_t stride = fbw * 64u * bytesPerPixel;
++
++    // Both CRT formats share the CT32 word layout. Resolve it once per
++    // scanout instead of calling the GS format dispatcher for each pixel.
++    if (useLocalMemoryLayout && (frame.psm == GS_PSM_CT32 || frame.psm == GS_PSM_CT24))
++    {
++        const uint32_t alpha = preserveAlpha && frame.psm == GS_PSM_CT32 ? 0u : 0xff000000u;
++        for (uint32_t y = 0; y < height; ++y)
++        {
++            uint8_t* row = outPixels.data() + y * kHostFrameWidth * 4u;
++            for (uint32_t x = 0; x < width; ++x)
++            {
++                const uint32_t offset = GSMem::TargetOffset<GSMem::C32>(basePtr, fbw, sourceOriginX + x, sourceOriginY + y);
++                uint32_t pixel;
++                std::memcpy(&pixel, m_vram + offset, sizeof(pixel));
++                pixel |= alpha;
++                std::memcpy(row + x * 4u, &pixel, sizeof(pixel));
++            }
++        }
++        return true;
++    }
+ 
+     for (uint32_t y = 0; y < height; ++y)
+     {
+@@ -4277,7 +4342,7 @@
+         if (pixels.empty() && !CopyFrameToHostRgba(displayFrame, width, height, pixels, preserveAlpha, true, true, origin.x, origin.y))
+             return false;
+ 
+-        if (!usedPreferred && displayFrame.fbp == 0u && countNonBlackPixels(pixels, width, height) == 0u)
++        if (!usedPreferred && displayFrame.fbp == 0u && !hasVisibleColor(pixels, width, height))
+         {
+             for (const GSFrameReg &candidate : request.contextFrames)
+             {
+@@ -4286,7 +4351,7 @@
+                 std::vector<uint8_t> candidatePixels;
+                 if (!CopyFrameToHostRgba(candidate, width, height, candidatePixels, preserveAlpha, true, true, 0u, 0u))
+                     continue;
+-                if (countNonBlackPixels(candidatePixels, width, height) == 0u)
++                if (!hasVisibleColor(candidatePixels, width, height))
+                     continue;
+                 selected = candidate;
+                 pixels.swap(candidatePixels);
