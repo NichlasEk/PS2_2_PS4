@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <mutex>
@@ -173,6 +174,10 @@ class GSPs4GnmBackend final : public GSRasterBackend {
       kFbCount * kFbStride + kVramSize + kLutsSize + kSceneSlots * kSceneSlotSize + kMovieBufBytes + kAlign;
 
   mutable std::mutex mutex_;
+  std::mutex submitMutex_;
+  std::condition_variable submitCv_;
+  uint64_t nextSubmitOrder_ = 0;
+  uint64_t completedSubmitOrder_ = 0;
   int handle_ = -1;
   off_t dmemOffset_ = -1;
   void *mapping_ = nullptr;
@@ -197,12 +202,17 @@ class GSPs4GnmBackend final : public GSRasterBackend {
 
   // Per-frame staging lists (8x8 tile binning)
   struct PrimBBox { uint8_t tx0, ty0, tx1, ty1; };
+  struct BinScratch {
+    std::vector<PrimBBox> bboxes;
+    std::vector<uint32_t> tileCounts;
+    std::vector<uint32_t> tileCursor;
+  };
   std::vector<GpuPrim> prims_;
-  std::vector<PrimBBox> bboxes_;
-  std::vector<uint32_t> tileCounts_;
-  std::vector<uint32_t> tileOffsets_;
-  std::vector<uint32_t> tileCursor_;
   std::vector<std::array<uint32_t, 256>> clutPool_;
+  BinScratch flushScratch_;
+  std::vector<GpuPrim> presentPrims_;
+  std::vector<std::array<uint32_t, 256>> presentCluts_;
+  BinScratch presentScratch_;
   uint64_t lastClutGen_ = 0;
   uint64_t lastClutKey_ = 0;
   uint32_t lastFbp_ = 0;
@@ -370,11 +380,15 @@ class GSPs4GnmBackend final : public GSRasterBackend {
 #endif
 
     prims_.reserve(kMaxPrims);
-    bboxes_.reserve(kMaxPrims);
-    tileCounts_.resize(kNumTiles);
-    tileOffsets_.resize(kNumTiles);
-    tileCursor_.resize(kNumTiles);
     clutPool_.reserve(kMaxCluts);
+    flushScratch_.bboxes.reserve(kMaxPrims);
+    flushScratch_.tileCounts.resize(kNumTiles);
+    flushScratch_.tileCursor.resize(kNumTiles);
+    presentPrims_.reserve(kMaxPrims);
+    presentCluts_.reserve(kMaxCluts);
+    presentScratch_.bboxes.reserve(kMaxPrims);
+    presentScratch_.tileCounts.resize(kNumTiles);
+    presentScratch_.tileCursor.resize(kNumTiles);
 
     OrbisVideoOutBufferAttribute attr{};
     sceVideoOutSetBufferAttribute(&attr, 0x80000000, 1, 0, kScreenW, kScreenH, kScreenW);
@@ -385,12 +399,14 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     return true;
   }
 
-  bool binSceneLocked(uint8_t *scene) {
-    std::fill(tileCounts_.begin(), tileCounts_.end(), 0u);
-    bboxes_.resize(prims_.size());
-    auto &bboxes = bboxes_;
-    for (size_t i = 0; i < prims_.size(); ++i) {
-      const auto &p = prims_[i];
+  static bool binScene(uint8_t *scene, const std::vector<GpuPrim> &prims,
+                       const std::vector<std::array<uint32_t, 256>> &cluts,
+                       BinScratch &sc) {
+    std::fill(sc.tileCounts.begin(), sc.tileCounts.end(), 0u);
+    sc.bboxes.resize(prims.size());
+    auto &bboxes = sc.bboxes;
+    for (size_t i = 0; i < prims.size(); ++i) {
+      const auto &p = prims[i];
       const uint32_t kind = (p.clutAndPsm >> 30) & 3u;
       float minX, maxX, minY, maxY;
       if (kind == 0u) {
@@ -421,38 +437,38 @@ class GSPs4GnmBackend final : public GSRasterBackend {
       bboxes[i] = {tx0, ty0, tx1, ty1};
       for (uint32_t ty = ty0; ty <= ty1; ++ty)
         for (uint32_t tx = tx0; tx <= tx1; ++tx)
-          ++tileCounts_[ty * kTilesX + tx];
+          ++sc.tileCounts[ty * kTilesX + tx];
     }
 
     uint32_t totalIdx = 0;
     auto *meta = reinterpret_cast<uint32_t *>(scene + kTileMetaOff);
     for (uint32_t t = 0; t < kNumTiles; ++t) {
-      tileOffsets_[t] = totalIdx;
-      tileCursor_[t] = totalIdx;
+      sc.tileCursor[t] = totalIdx;
       meta[t * 2u + 0u] = kTileIdxOff + totalIdx * 4u;
-      meta[t * 2u + 1u] = tileCounts_[t];
-      totalIdx += tileCounts_[t];
+      meta[t * 2u + 1u] = sc.tileCounts[t];
+      totalIdx += sc.tileCounts[t];
     }
     if (totalIdx > kMaxTileIndices)
       return false;
 
     auto *idxOut = reinterpret_cast<uint32_t *>(scene + kTileIdxOff);
-    for (size_t i = 0; i < prims_.size(); ++i) {
+    for (size_t i = 0; i < prims.size(); ++i) {
       const auto &bb = bboxes[i];
       if (bb.tx0 > bb.tx1) continue;
       for (uint32_t ty = bb.ty0; ty <= bb.ty1; ++ty)
         for (uint32_t tx = bb.tx0; tx <= bb.tx1; ++tx)
-          idxOut[tileCursor_[ty * kTilesX + tx]++] = static_cast<uint32_t>(i);
+          idxOut[sc.tileCursor[ty * kTilesX + tx]++] = static_cast<uint32_t>(i);
     }
 
-    if (!clutPool_.empty())
-      memcpy(scene + kClutPoolOff, clutPool_.data(), clutPool_.size() * 1024u);
-    if (!prims_.empty())
-      memcpy(scene + kPrimsOff, prims_.data(), prims_.size() * sizeof(GpuPrim));
+    if (!cluts.empty())
+      memcpy(scene + kClutPoolOff, cluts.data(), cluts.size() * 1024u);
+    if (!prims.empty())
+      memcpy(scene + kPrimsOff, prims.data(), prims.size() * sizeof(GpuPrim));
     return true;
   }
 
-  void emitRasterDispatchLocked(Pm4Builder &pm4, uint8_t *scene) {
+  void emitRasterDispatch(Pm4Builder &pm4, uint8_t *scene, uint32_t fbp, uint32_t fbw,
+                          uint32_t fpsm, uint32_t zbp) const {
     const uint64_t rasterAddr = reinterpret_cast<uint64_t>(rasterShaderMem_);
     uint32_t rPgm[2] = {static_cast<uint32_t>(rasterAddr >> 8),
                         static_cast<uint32_t>(rasterAddr >> 40)};
@@ -470,9 +486,9 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     makeBufferVSharp(rUser + 0, reinterpret_cast<uint64_t>(vramPtr_), kVramSize);
     makeBufferVSharp(rUser + 4, reinterpret_cast<uint64_t>(lutsPtr_), kLutsSize);
     makeBufferVSharp(rUser + 8, reinterpret_cast<uint64_t>(scene), kSceneSlotSize);
-    rUser[12] = (lastFbp_ & 0x1FFu) | ((lastFbw_ & 0x3Fu) << 9) |
-                (encodeFpsm(lastFpsm_) << 16);
-    rUser[13] = lastZbp_ | (lastFbw_ << 16);
+    rUser[12] = (fbp & 0x1FFu) | ((fbw & 0x3Fu) << 9) |
+                (encodeFpsm(fpsm) << 16);
+    rUser[13] = zbp | (fbw << 16);
     rUser[14] = kPrimsOff;
     rUser[15] = kClutPoolOff;
     pm4.setShRegCompute(0x240u, rUser, 16);
@@ -483,22 +499,30 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     if (!initialized_ || prims_.empty())
       return;
     uint8_t *scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
-    if (!binSceneLocked(scene)) {
+    if (!binScene(scene, prims_, clutPool_, flushScratch_)) {
       prims_.clear();
       clutPool_.clear();
       lastClutGen_ = 0;
       return;
     }
+    const uint64_t myOrder = nextSubmitOrder_++;
     uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
     Pm4Builder pm4{dcb, 0};
-    emitRasterDispatchLocked(pm4, scene);
+    emitRasterDispatch(pm4, scene, lastFbp_, lastFbw_, lastFpsm_, lastZbp_);
     pm4.computeBarrier();
 
     void *dcbAddrs[1] = {dcb};
     uint32_t dcbSizes[1] = {pm4.count * 4u};
-    sceGnmFlushGarlic();
-    sceGnmSubmitCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr);
-    sceGnmSubmitDone();
+    {
+      std::unique_lock<std::mutex> slock(submitMutex_);
+      submitCv_.wait(slock, [&] { return completedSubmitOrder_ == myOrder; });
+      sceGnmFlushGarlic();
+      sceGnmSubmitCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr);
+      sceGnmSubmitDone();
+      ++completedSubmitOrder_;
+      slock.unlock();
+      submitCv_.notify_all();
+    }
 
     prims_.clear();
     clutPool_.clear();
@@ -958,21 +982,44 @@ public:
   }
 
   PresentationFrame Present(const GSPresentationRequest &req) override {
-    std::unique_lock<std::mutex> lock(mutex_);
     PresentationFrame out{};
-    if (!initialized_)
-      return out;
+    uint64_t myOrder = 0;
+    uint32_t seq = 0;
+    unsigned fbSlot = 0;
+    uint8_t *scene = nullptr;
+    uint32_t *dcb = nullptr;
+    uint32_t sourceFbp = 0;
+    uint32_t rasterFbw = 10u;
+    uint32_t rasterFpsm = GS_PSM_CT32;
+    uint32_t rasterZbp = 0;
+    int videoHandle = -1;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      if (!initialized_)
+        return out;
+      myOrder = nextSubmitOrder_++;
+      seq = ++flipSequence_;
+      fbSlot = (seq - 1u) % kFbCount;
+      scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
+      dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
+      sourceFbp = lastFbp_;
+      rasterFbw = lastFbw_;
+      rasterFpsm = lastFpsm_;
+      rasterZbp = lastZbp_;
+      videoHandle = handle_;
+      presentPrims_.clear();
+      presentPrims_.swap(prims_);
+      presentCluts_.clear();
+      presentCluts_.swap(clutPool_);
+      lastClutGen_ = 0;
+    }
 
-    const uint32_t seq = ++flipSequence_;
-    const unsigned fbSlot = (seq - 1u) % kFbCount;
-    uint8_t *scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
+    const bool hasPrims = !presentPrims_.empty() &&
+                          binScene(scene, presentPrims_, presentCluts_, presentScratch_);
 
-    const bool hasPrims = !prims_.empty() && binSceneLocked(scene);
-
-    uint32_t *dcb = dcbSlot_[(dcbCursor_++) % kDcbSlots];
     Pm4Builder pm4{dcb, 0};
     if (hasPrims) {
-      emitRasterDispatchLocked(pm4, scene);
+      emitRasterDispatch(pm4, scene, sourceFbp, rasterFbw, rasterFpsm, rasterZbp);
       pm4.computeBarrier();
     }
 
@@ -1009,11 +1056,6 @@ public:
 
     const uint64_t fbAddr =
         reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);
-    // Store the 4 scanout parameters at offset 2048*4 = 8192 in the CT32 LUT buffer
-    ct32ScanoutLut_[2048u] = fbp * 8192u;
-    ct32ScanoutLut_[2049u] = fbw;
-    ct32ScanoutLut_[2050u] = originX;
-    ct32ScanoutLut_[2051u] = (originY1 & 0x7FFu) | ((originY2 & 0x7FFu) << 11) | (blendAlp << 22);
 
     uint32_t sUser[16];
     makeDisplayTSharp(sUser + 0, fbAddr, kScreenW, kScreenH);
@@ -1025,22 +1067,29 @@ public:
 
     void *dcbAddrs[1] = {dcb};
     uint32_t dcbSizes[1] = {pm4.count * 4u};
-    sceGnmFlushGarlic();
-    if (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
-                                          handle_, fbSlot, 1, seq) < 0)
+    bool submitOk = false;
+    {
+      std::unique_lock<std::mutex> slock(submitMutex_);
+      submitCv_.wait(slock, [&] { return completedSubmitOrder_ == myOrder; });
+      // Store the 4 scanout parameters at offset 2048*4 = 8192 in the CT32 LUT buffer
+      ct32ScanoutLut_[2048u] = fbp * 8192u;
+      ct32ScanoutLut_[2049u] = fbw;
+      ct32ScanoutLut_[2050u] = originX;
+      ct32ScanoutLut_[2051u] = (originY1 & 0x7FFu) | ((originY2 & 0x7FFu) << 11) | (blendAlp << 22);
+      sceGnmFlushGarlic();
+      submitOk = (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
+                                                    videoHandle, fbSlot, 1, seq) >= 0);
+      if (submitOk)
+        sceGnmSubmitDone();
+      ++completedSubmitOrder_;
+      slock.unlock();
+      submitCv_.notify_all();
+    }
+    if (!submitOk)
       return out;
-    sceGnmSubmitDone();
-
-    prims_.clear();
-    clutPool_.clear();
-    lastClutGen_ = 0;
 
     // Triple-buffered pipelined flip: only wait for flip (seq - 1) so the GPU
     // can stay 1 frame ahead without quantizing 17-18ms frames down to 30 FPS.
-    const int videoHandle = handle_;
-    const uint32_t sourceFbp = lastFbp_;
-    lock.unlock();
-
     if (seq > 1u) {
       const uint32_t waitSeq = seq - 1u;
       for (unsigned i = 0; i < 15000; ++i) {
@@ -1066,6 +1115,7 @@ public:
     if (bytes > kMovieBufBytes)
       return false;
 
+    const uint64_t myOrder = nextSubmitOrder_++;
     const uint32_t seq = ++flipSequence_;
     const unsigned fbSlot = (seq - 1u) % kFbCount;
     memcpy(movieBuf_, rgba, bytes);
@@ -1088,10 +1138,6 @@ public:
 
     const uint64_t fbAddr =
         reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);
-    ct32ScanoutLut_[2048u] = (width << 16u) / 960u;
-    ct32ScanoutLut_[2049u] = 0u;
-    ct32ScanoutLut_[2050u] = width;
-    ct32ScanoutLut_[2051u] = (height << 16u) / 720u;
 
     uint32_t sUser[16];
     makeDisplayTSharp(sUser + 0, fbAddr, kScreenW, kScreenH);
@@ -1103,11 +1149,25 @@ public:
 
     void *dcbAddrs[1] = {dcb};
     uint32_t dcbSizes[1] = {pm4.count * 4u};
-    sceGnmFlushGarlic();
-    if (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
-                                          handle_, fbSlot, 1, seq) < 0)
+    bool submitOk = false;
+    {
+      std::unique_lock<std::mutex> slock(submitMutex_);
+      submitCv_.wait(slock, [&] { return completedSubmitOrder_ == myOrder; });
+      ct32ScanoutLut_[2048u] = (width << 16u) / 960u;
+      ct32ScanoutLut_[2049u] = 0u;
+      ct32ScanoutLut_[2050u] = width;
+      ct32ScanoutLut_[2051u] = (height << 16u) / 720u;
+      sceGnmFlushGarlic();
+      submitOk = (sceGnmSubmitAndFlipCommandBuffers(1, dcbAddrs, dcbSizes, nullptr, nullptr,
+                                                    handle_, fbSlot, 1, seq) >= 0);
+      if (submitOk)
+        sceGnmSubmitDone();
+      ++completedSubmitOrder_;
+      slock.unlock();
+      submitCv_.notify_all();
+    }
+    if (!submitOk)
       return false;
-    sceGnmSubmitDone();
 
     const int videoHandle = handle_;
     lock.unlock();
