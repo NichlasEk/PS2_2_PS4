@@ -367,3 +367,32 @@ The full-game test used the same US disc, scripted weapon selection, held fire a
 | Direct writes and masked retirement | 31.67, 31.90 | 28.7, 29.6 |
 
 Matching the same corridor backdrop at +92.93 s in the unprofiled control placed it at +91.13 and +91.32 s in the two combined runs. Across the matched section starting at the control's +72.09 s, the observed rates were 26.98 images/s for the control and 28.10 and 28.78 for the combined build. The combat measurements show a modest improvement with run-to-run variation. The 60 FPS gameplay target and physical PS4 timing remain open. This round measured gameplay only.
+
+### 2026-11-30 — Share VU1 overlay code and batch its cycle counter
+
+The baseline was 6f01386. The compiler keeps a cycle base for each straight-line block. A pair reads its issue time at a constant offset from that base. Stalls advance the base by the number of cycles actually spent waiting, and an indirect jump or resume compensates for entry in the middle of a block. Register and GIF pipeline events still retire on each due cycle. The four captured overlays now share native blocks when their emitted operations, including dependency checks and flag handling, agree. A branch selects an overlay at runtime only when its possible destinations differ.
+
+On the OpenOrbis object, the four original program functions occupied 604,933 bytes in total. The shared function occupies 203,326 bytes, a 66.4% reduction. This compares the program function bodies and excludes the rest of the interpreter and jump tables. The independent host replay used Clang targeting btver2, the same single-profile fallback configuration and five alternating pinned runs per scene. Times below are median milliseconds for 15 passes.
+
+| Replay | 6f01386 | Block cycles alone | Block cycles and sharing |
+| --- | ---: | ---: | ---: |
+| Stage 1 | 39.58 | 38.32 | 37.69 |
+| Stage 1 effects | 36.09 | 35.04 | 35.02 |
+| Weapon selection | 35.36 | 33.24 | 33.42 |
+
+Full-capture VU state, memory and ordered GIF digests matched the previous recompiler for all three scenes. Replays with 1–64 cycle budgets also matched. A 256-input corpus entered the four overlays at 18 PCs each, including six mid-block PCs per overlay, with a complete EOP tag in each RAM qword for synthetic XGKICK. The builds matched 128 packets and digest 9a2c8178dfbb2b71. A separate corpus alternated an unknown overlay with out-of-range entry into a known overlay and matched digest f59f9012c9af6d0c. The host memory, GS and VU tests passed 211/214 on both the 6f01386 and shared builds. The same three FMAC flag tests failed on both. These comparisons retain the previous recompiler's floating-point behavior.
+
+An extra experiment bypassed hazard checks whenever the pipeline was idle. In a second five-run host comparison it increased the Stage 1 time from 39.99 to 41.18 ms, effects from 36.90 to 38.11 ms and weapon selection from 35.50 to 36.96 ms. The selected binary uses the shared implementation without this guard.
+
+The same automated Stage 1 combat route ran serially in Cordial shadPS4 under Wayland. The observer counted changed images at 60 Hz. Two controls were used: the handoff binary and a rebuild linking the original VU object with exactly the same remaining objects as the candidate.
+
+| Full-game executable | +60–70 s | +70–80 s | +80–90 s | +60–90 s | +85–95 s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Handoff executable | 54.5 | 48.0 | 35.8 | 46.10 | 40.4 |
+| Relinked control | 56.5 | 46.5 | 39.0 | 47.33 | 40.4 |
+| Shared build, first run | 56.5 | 49.7 | 36.6 | 47.60 | 41.6 |
+| Shared build, second run | 55.9 | 49.3 | 37.0 | 47.40 | 42.9 |
+
+At the last matched Stage 1 landmark, the handoff and first candidate arrived at 93.09 and 92.42 s. The relinked control and second candidate arrived at 93.10 and 92.56 s. The full-game gains are smaller than the code-size reduction, and the relinked control was faster over the +80–90 s window. The tested PS4 eboot SHA-256 is cb442b90687c365663b34aa26fbee268bb829a7eebcc92afc5c9773f6c38de1d. The original handoff eboot is preserved at build/vu-blocks/control.bin (89db841e4b75e39bd4b2123b902f38cf0c18cd318736351591a7f6bfcb696de8). Physical PS4 and FMV timing remain unmeasured in this pass.
+
+A third run continued to +150 s with more firing and movement after +95 s. It measured 46.47 changed images/s at +60–90 s and 40.9 at +85–95 s. Across all three runs the whole-window result overlaps the controls. The two combat views at +100 and +140 s show the ring encounter continuing. Enabling the existing unknown-overlay dump in the private shadPS4 data directory after +95 s produced no new microcode dump through the end of this route.

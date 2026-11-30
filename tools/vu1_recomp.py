@@ -3,12 +3,13 @@
 Reads one or more 256-call VU1 replay captures (33448-byte Sample records),
 extracts every distinct 16 KiB VU1 microcode image, performs static CFG,
 3-cycle lane-exact hazard analysis, and dead-flag liveness analysis, and emits
-compact native C++ lambdas inside VU1Interpreter::run() using SSE4.1 __m128
-vector math and direct goto control flow.
+a shared C++ control-flow graph inside VU1Interpreter::run() using SSE4.1
+vector math and block-relative issue cycles.
 
 Unrecognized microcode images automatically fall back to vu_native.py / interpreter.
 """
 import argparse
+import re
 import struct
 from pathlib import Path
 
@@ -453,7 +454,7 @@ def emit_upper_sse(p, indent: str):
             expr = f'_mm_andnot_ps(_mm_set1_ps(-0.0f), {load_fs()})'
         elif spec == 0x1E: expr = f'_mm_mul_ps({load_fs()}, {load_i()})'
         elif spec == 0x1F:  # CLIP inline
-            return [f'{indent}m_cycle = cyc; execClipInline(vf[{fs}], vf[{ft}][3]); slowMode = true;'], [], False
+            return [f'{indent}m_cycle = issueCycle; execClipInline(vf[{fs}], vf[{ft}][3]); slowMode = true;'], [], False
         elif spec == 0x20: expr = f'_mm_add_ps({load_fs()}, {load_q()})'
         elif spec == 0x21: expr = f'_mm_add_ps({load_acc()}, _mm_mul_ps({load_fs()}, {load_q()}))'
         elif spec == 0x22: expr = f'_mm_add_ps({load_fs()}, {load_i()})'
@@ -483,10 +484,10 @@ def emit_upper_sse(p, indent: str):
             if p['upper_direct']:
                 commit.append(f'{indent}_mm_storeu_ps(vf[{write_reg}], uNew);')
             else:
-                commit.append(f'{indent}m_cycle = cyc; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {write_reg}u, {p["u_write"][1]}u);')
+                commit.append(f'{indent}m_cycle = issueCycle; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {write_reg}u, {p["u_write"][1]}u);')
                 commit.append(f'{indent}_mm_storeu_ps(uDst, uNew); slowMode = true;')
         else:
-            comp.append(f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = cyc;')
+            comp.append(f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = issueCycle;')
             comp.append(f'{indent}execUpper(0x{hi:08x}u); slowMode = true;')
         return comp, commit, False
 
@@ -494,10 +495,10 @@ def emit_upper_sse(p, indent: str):
     if is_fmac_flags:
         if p['flag_dead']:
             comp.append('#ifdef GRADIUS_VU1_EXACT_FLAGS')
-            comp.append(f'{indent}updateFlagsSse(uRes, {dest}u, {"true" if p["flag_direct"] else "false"});')
+            comp.append(f'{indent}updateFlagsSse(issueCycle, uRes, {dest}u, {"true" if p["flag_direct"] else "false"});')
             comp.append('#endif')
         else:
-            comp.append(f'{indent}updateFlagsSse(uRes, {dest}u, {"true" if p["flag_direct"] else "false"});')
+            comp.append(f'{indent}updateFlagsSse(issueCycle, uRes, {dest}u, {"true" if p["flag_direct"] else "false"});')
 
     commit = []
     if to_acc:
@@ -506,7 +507,7 @@ def emit_upper_sse(p, indent: str):
         if p['upper_direct']:
             commit.append(f'{indent}{emit_sse_store(f"vf[{write_reg}]", "uRes", dest)}')
         else:
-            commit.append(f'{indent}m_cycle = cyc; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {write_reg}u, {dest}u);')
+            commit.append(f'{indent}m_cycle = issueCycle; float *uDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {write_reg}u, {dest}u);')
             commit.append(f'{indent}_mm_storeu_ps(uDst, uRes); slowMode = true;')
     return comp, commit, False
 
@@ -542,7 +543,7 @@ def emit_lower_inline(p, indent: str):
         if p['lower_direct']:
             return [f'{indent}{emit_sse_store(f"vf[{l_reg}]", val_expr, dest)}']
         return [
-            f'{indent}m_cycle = cyc; float *lDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {l_reg}u, {dest}u);',
+            f'{indent}m_cycle = issueCycle; float *lDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {l_reg}u, {dest}u);',
             f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));',
             f'{indent}{emit_sse_store("lDst", val_expr, dest)} slowMode = true;',
         ]
@@ -581,7 +582,7 @@ def emit_lower_inline(p, indent: str):
     if hi7 == 0x10:  # FCEQ
         return [f'{indent}vi[1] = ((m_state.clip & 0xFFFFFFu) == 0x{imm24:x}u) ? 1 : 0;']
     if hi7 == 0x11:  # FCSET
-        return [f'{indent}m_cycle = cyc; queueFcset(0x{imm24:x}u); slowMode = true;']
+        return [f'{indent}m_cycle = issueCycle; queueFcset(0x{imm24:x}u); slowMode = true;']
     if hi7 == 0x12:  # FCAND
         return [f'{indent}vi[1] = ((m_state.clip & 0x{imm24:x}u) != 0u) ? 1 : 0;']
     if hi7 == 0x13:  # FCOR
@@ -682,14 +683,14 @@ def emit_lower_inline(p, indent: str):
             if spec == 0x69:  # XITOP
                 return [f'{indent}vi[{vit}] = static_cast<int32_t>(m_state.itop & 0x3FFu);'] if vit else []
             if spec == 0x6C:  # XGKICK
-                return [f'{indent}m_cycle = cyc; startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}]))); slowMode = true;']
+                return [f'{indent}m_cycle = issueCycle; startXgkick(static_cast<uint32_t>(static_cast<uint16_t>(vi[{vis}]))); slowMode = true;']
 
     # Fallback to execLower for DIV/SQRT/RSQRT/EFU/R*/etc.
-    lines = [f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = cyc;']
+    lines = [f'{indent}m_state.pc = {p["slot"] * 8}u; m_cycle = issueCycle;']
     if l_reg != 0 and not p['lower_direct']:
         lines.append(f'{indent}const __m128 lSaved = _mm_loadu_ps(vf[{l_reg}]);')
         lines.append(f'{indent}execLower(0x{lo:08x}u, vuData, dataSize, gs, memory, 0x{p["hi"]:08x}u);')
-        lines.append(f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, cyc, {l_reg}u, {l_lanes}u);')
+        lines.append(f'{indent}float *lDst = reserveVfWrite(masks, m_vfWritePipeline, issueCycle, {l_reg}u, {l_lanes}u);')
         lines.append(f'{indent}_mm_storeu_ps(lDst, _mm_loadu_ps(vf[{l_reg}]));')
         lines.append(f'{indent}_mm_storeu_ps(vf[{l_reg}], lSaved); slowMode = true;')
     else:
@@ -697,8 +698,9 @@ def emit_lower_inline(p, indent: str):
     return lines
 
 
-def emit_pair_body(p, indent: str, emit_branch_eval: bool = False):
-    lines = []
+def emit_pair_body(p, indent: str, emit_branch_eval: bool = False, offset: int = 0,
+                   finish_block: bool = True):
+    lines = [f'{indent}uint64_t issueCycle = cyc + {offset}u;']
     lo = p['lo']
     hi7 = (lo >> 25) & 0x7F
     is_fdiv_op = (not p['i_bit'] and hi7 == 0x40 and (lo & 0x3F) >= 0x3C and
@@ -710,13 +712,13 @@ def emit_pair_body(p, indent: str, emit_branch_eval: bool = False):
                  ((lo & 3) | ((lo >> 4) & 0x7C)) == 0x6C)
     if p['vf_stall_reads']:
         terms = ' | '.join(f'(masks.pendingVf[{r}] & 0x{l * 0x1111:04x}u)' for r, l in p['vf_stall_reads'])
-        lines.append(f'{indent}{{ const unsigned vfHz = {terms}; if (__builtin_expect(vfHz != 0u, 0)) stallVf(vfHz); }}')
+        lines.append(f'{indent}{{ const unsigned vfHz = {terms}; if (__builtin_expect(vfHz != 0u, 0)) stallVf(issueCycle, vfHz); }}')
     if is_fdiv_op:
-        lines.append(f'{indent}if (__builtin_expect(m_fdiv.valid, 0)) stallUntil(m_fdiv.readyCycle);')
+        lines.append(f'{indent}if (__builtin_expect(m_fdiv.valid, 0)) stallUntil(issueCycle, m_fdiv.readyCycle);')
     if is_efu_op:
-        lines.append(f'{indent}if (__builtin_expect(masks.efu != 0u, 0)) stallEfu();')
+        lines.append(f'{indent}if (__builtin_expect(masks.efu != 0u, 0)) stallEfu(issueCycle);')
     if is_xgkick:
-        lines.append(f'{indent}if (__builtin_expect(m_xgkick.active, 0)) stallXgkick();')
+        lines.append(f'{indent}if (__builtin_expect(m_xgkick.active, 0)) stallXgkick(issueCycle);')
 
     u_comp, u_commit, _ = emit_upper_sse(p, indent)
     if emit_branch_eval:
@@ -728,14 +730,136 @@ def emit_pair_body(p, indent: str, emit_branch_eval: bool = False):
         lines += l_lines
         lines += u_commit
 
-    lines.append(f'{indent}FAST_ADVANCE();')
+    lines.append(f'{indent}if (__builtin_expect(slowMode, 0)) {{ m_cycle = issueCycle + 1u; slowMode = advanceSlow(); }}')
+    # A stall advances the block base by its actual duration. With no stall
+    # the subtraction cancels the constant offset and emits no clock update.
+    if finish_block:
+        lines.append(f'{indent}cyc = issueCycle + 1u;')
+    elif p['vf_stall_reads'] or is_fdiv_op or is_efu_op or is_xgkick:
+        lines.append(f'{indent}cyc = issueCycle - {offset}u;')
     return lines
 
 
-def emit_program_lambda(prog_hash: int, pairs: list):
+def block_offsets(pairs):
     n = len(pairs)
+    # Static edges enter at a block boundary. An indirect jump or resume may
+    # enter at any pair and compensates for its offset in dispatch_target.
+    starts = {0, n}
+    for slot, pair in enumerate(pairs):
+        if pair['l_br'] or pair['e_bit']:
+            starts.update((slot, slot + 1, slot + 2))
+            if pair['l_rel'] is not None:
+                starts.add(slot + 1 + pair['l_rel'])
+    offsets = []
+    for slot in range(n):
+        offsets.append(0 if slot in starts else offsets[-1] + 1)
+
+    return starts, offsets
+
+
+def emit_slot(s, pairs, starts, offsets):
     out = []
-    out.append(f'    auto runRecompiled_{prog_hash:016x} = [&]() __attribute__((noinline)) -> bool {{')
+    n = len(pairs)
+    p = pairs[s]
+    if p['e_bit']:
+        out.append('        {')
+        out.append('            {')
+        out += emit_pair_body(p, '                ')
+        out.append('            }')
+        if s + 1 < n:
+            out.append('            {')
+            out += emit_pair_body(pairs[s + 1], '                ')
+            out.append('            }')
+        out.append(f'            m_cycle = cyc; m_state.pc = {(s + 2) * 8}u;')
+        out.append('            programEnded = true;')
+        out.append('            return true;')
+        out.append('        }')
+        return out
+
+    if p['l_br']:
+        lo = p['lo']
+        hi7 = (lo >> 25) & 0x7F
+        vit = (lo >> 16) & 0xF
+        vis = (lo >> 11) & 0xF
+        out.append('        {')
+        rd_it = f'readBranchVi({vit}u)' if p['prev_writes_vi'] else f'vi[{vit}]'
+        rd_is = f'readBranchVi({vis}u)' if p['prev_writes_vi'] else f'vi[{vis}]'
+        if hi7 == 0x20:
+            out.append('            const bool taken = true;')
+        elif hi7 == 0x21:
+            out.append('            const bool taken = true;')
+            if vit:
+                out.append(f'            vi[{vit}] = {s + 2};')
+        elif hi7 == 0x24:
+            out.append(f'            const uint32_t jTarget = static_cast<uint32_t>(static_cast<uint16_t>({rd_is})) & 0x7FFu;')
+        elif hi7 == 0x25:
+            out.append(f'            const uint32_t jTarget = static_cast<uint32_t>(static_cast<uint16_t>({rd_is})) & 0x7FFu;')
+            if vit:
+                out.append(f'            vi[{vit}] = {s + 2};')
+        elif hi7 == 0x28:
+            out.append(f'            const bool taken = (static_cast<int16_t>({rd_it}) == static_cast<int16_t>({rd_is}));')
+        elif hi7 == 0x29:
+            out.append(f'            const bool taken = (static_cast<int16_t>({rd_it}) != static_cast<int16_t>({rd_is}));')
+        elif hi7 == 0x2C:
+            out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) < 0);')
+        elif hi7 == 0x2D:
+            out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) > 0);')
+        elif hi7 == 0x2E:
+            out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) <= 0);')
+        elif hi7 == 0x2F:
+            out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) >= 0);')
+        if p['prev_writes_vi']:
+            out.append('            m_viBranchBackupValid = false;')
+
+        out.append('            {')
+        out += emit_pair_body(p, '                ', emit_branch_eval=True)
+        out.append('            }')
+        if s + 1 < n:
+            out.append('            {')
+            out += emit_pair_body(pairs[s + 1], '                ')
+            out.append('            }')
+
+        if hi7 in (0x24, 0x25):
+            out.append('            if (__builtin_expect(cyc >= cycLimit, 0)) { m_cycle = cyc; m_state.pc = jTarget * 8u; return true; }')
+            out.append('            targetSlot = jTarget;')
+            out.append('            goto dispatch_target;')
+        else:
+            tgt = s + 1 + p['l_rel']
+            if 0 <= tgt < n:
+                clear_tgt = '' if pairs[tgt]['l_br'] else 'm_viBranchBackupValid = false; '
+                clear_ft = '' if (s + 2 < n and pairs[s + 2]['l_br']) else 'm_viBranchBackupValid = false; '
+                if hi7 in (0x20, 0x21):
+                    if tgt <= s:
+                        out.append(f'            if (__builtin_expect(cyc >= cycLimit, 0)) {{ m_cycle = cyc; m_state.pc = {tgt * 8}u; return true; }}')
+                    out.append(f'            {clear_tgt}goto L_{tgt:04x};')
+                else:
+                    if tgt <= s:
+                        out.append(f'            if (taken) {{ if (__builtin_expect(cyc >= cycLimit, 0)) {{ m_cycle = cyc; m_state.pc = {tgt * 8}u; return true; }} {clear_tgt}goto L_{tgt:04x}; }}')
+                    else:
+                        out.append(f'            if (taken) {{ {clear_tgt}goto L_{tgt:04x}; }}')
+                    if s + 2 < n:
+                        out.append(f'            {clear_ft}goto L_{s + 2:04x};')
+                    else:
+                        out.append(f'            m_cycle = cyc; m_state.pc = {(s + 2) * 8}u; return false;')
+            else:
+                out.append(f'            m_cycle = cyc; m_state.pc = {tgt * 8}u; return false;')
+        out.append('        }')
+        return out
+
+    out.append('        {')
+    out += emit_pair_body(p, '            ', offset=offsets[s], finish_block=s + 1 in starts)
+    out.append('        }')
+
+    if s + 1 < n:
+        out.append(f'        goto L_{s + 1:04x};')
+    else:
+        out.append(f'        m_cycle = cyc; m_state.pc = {n * 8}u; return false;')
+    return out
+
+
+def emit_program_lambda(programs):
+    out = []
+    out.append('    auto runRecompiled = [&](unsigned overlay) __attribute__((noinline)) -> bool {')
     out.append('        if (dataSize < 16u || (dataSize & (dataSize - 1u)) != 0u) return false;')
     out.append('        const uint32_t dataMask = static_cast<uint32_t>(dataSize - 16u);')
     out.append('        auto &masks = vuMasks(this);')
@@ -757,29 +881,29 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('            if (m_xgkick.active) progressXgkick();')
     out.append('            return checkSlow();')
     out.append('        };')
-    out.append('        auto stallUntil = [&](uint64_t readyCycle) __attribute__((noinline)) {')
-    out.append('            m_cycle = cyc;')
+    out.append('        auto stallUntil = [&](uint64_t &clock, uint64_t readyCycle) __attribute__((noinline)) {')
+    out.append('            m_cycle = clock;')
     out.append('            while (m_cycle < readyCycle) {')
     out.append('                ++m_cycle;')
     out.append('                commitReadyPipelines();')
     out.append('                if (m_xgkick.active) progressXgkick();')
     out.append('            }')
-    out.append('            cyc = m_cycle;')
+    out.append('            clock = m_cycle;')
     out.append('            slowMode = checkSlow();')
     out.append('        };')
-    out.append('        auto stallVf = [&](unsigned hz) __attribute__((noinline)) {')
-    out.append('            const unsigned rel = ((hz | (hz << 16)) >> (4u * (cyc & 3u))) & 0xffffu;')
-    out.append('            const uint64_t tgt = cyc + (31u - static_cast<unsigned>(__builtin_clz(rel))) / 4u;')
-    out.append('            stallUntil(tgt);')
+    out.append('        auto stallVf = [&](uint64_t &clock, unsigned hz) __attribute__((noinline)) {')
+    out.append('            const unsigned rel = ((hz | (hz << 16)) >> (4u * (clock & 3u))) & 0xffffu;')
+    out.append('            const uint64_t tgt = clock + (31u - static_cast<unsigned>(__builtin_clz(rel))) / 4u;')
+    out.append('            stallUntil(clock, tgt);')
     out.append('        };')
-    out.append('        auto stallEfu = [&]() __attribute__((noinline)) {')
-    out.append('            m_cycle = cyc;')
+    out.append('        auto stallEfu = [&](uint64_t &clock) __attribute__((noinline)) {')
+    out.append('            m_cycle = clock;')
     out.append('            while (masks.efu != 0u) {')
     out.append('                ++m_cycle;')
     out.append('                commitReadyPipelines();')
     out.append('                if (m_xgkick.active) progressXgkick();')
     out.append('            }')
-    out.append('            cyc = m_cycle;')
+    out.append('            clock = m_cycle;')
     out.append('            slowMode = checkSlow();')
     out.append('        };')
     out.append('        auto execClipInline = [&](const float *v, float w) __attribute__((always_inline)) {')
@@ -794,17 +918,17 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('                          (ex(v[2], 0u) ? 16u : 0u) | (ex(v[2], 0x80000000u) ? 32u : 0u);')
     out.append('            queueClip(fl);')
     out.append('        };')
-    out.append('        auto stallXgkick = [&]() __attribute__((noinline)) {')
-    out.append('            m_cycle = cyc;')
+    out.append('        auto stallXgkick = [&](uint64_t &clock) __attribute__((noinline)) {')
+    out.append('            m_cycle = clock;')
     out.append('            while (m_xgkick.active) {')
     out.append('                ++m_cycle;')
     out.append('                commitReadyPipelines();')
     out.append('                progressXgkick();')
     out.append('            }')
-    out.append('            cyc = m_cycle;')
+    out.append('            clock = m_cycle;')
     out.append('            slowMode = checkSlow();')
     out.append('        };')
-    out.append('        auto updateFlagsSse = [&](__m128 v, uint8_t dest, bool directFlag) {')
+    out.append('        auto updateFlagsSse = [&](uint64_t clock, __m128 v, uint8_t dest, bool directFlag) {')
     out.append('            alignas(16) float tmp[4];')
     out.append('            _mm_store_ps(tmp, v);')
     out.append('            uint32_t mac = 0u, status = 0u;')
@@ -825,122 +949,89 @@ def emit_program_lambda(prog_hash: int, pairs: list):
     out.append('                const uint32_t cur = status & 0xFu;')
     out.append('                m_state.status = (m_state.status & 0xFF0u) | cur | (cur << 6);')
     out.append('            } else {')
-    out.append('                auto &entry = m_flagPipeline[masks.flagSlot(cyc)];')
+    out.append('                auto &entry = m_flagPipeline[masks.flagSlot(clock)];')
     out.append('                entry.mac = mac; entry.status = status; entry.extraSticky = 0u;')
     out.append('                entry.writesMac = true; entry.writesStatus = true; slowMode = true;')
     out.append('            }')
     out.append('        };')
-    out.append('#define FAST_ADVANCE() do { \\')
-    out.append('            ++cyc; \\')
-    out.append('            if (__builtin_expect(slowMode, 0)) { m_cycle = cyc; slowMode = advanceSlow(); } \\')
-    out.append('        } while (0)')
     out.append('        goto dispatch_target;')
     out.append('')
 
-    for s in range(n):
-        p = pairs[s]
-        out.append(f'L_{s:04x}:')
-        if p['e_bit']:
-            out.append('        {')
-            out.append('            {')
-            out += emit_pair_body(p, '                ')
-            out.append('            }')
-            if s + 1 < n:
-                out.append('            {')
-                out += emit_pair_body(pairs[s + 1], '                ')
-                out.append('            }')
-            out.append(f'            m_cycle = cyc; m_state.pc = {(s + 2) * 8}u;')
-            out.append('            programEnded = true;')
-            out.append('            return true;')
-            out.append('        }')
-            continue
-
-        if p['l_br']:
-            lo = p['lo']
-            hi7 = (lo >> 25) & 0x7F
-            vit = (lo >> 16) & 0xF
-            vis = (lo >> 11) & 0xF
-            out.append('        {')
-            rd_it = f'readBranchVi({vit}u)' if p['prev_writes_vi'] else f'vi[{vit}]'
-            rd_is = f'readBranchVi({vis}u)' if p['prev_writes_vi'] else f'vi[{vis}]'
-            if hi7 == 0x20:
-                out.append('            const bool taken = true;')
-            elif hi7 == 0x21:
-                out.append('            const bool taken = true;')
-                if vit:
-                    out.append(f'            vi[{vit}] = {s + 2};')
-            elif hi7 == 0x24:
-                out.append(f'            const uint32_t jTarget = static_cast<uint32_t>(static_cast<uint16_t>({rd_is})) & 0x7FFu;')
-            elif hi7 == 0x25:
-                out.append(f'            const uint32_t jTarget = static_cast<uint32_t>(static_cast<uint16_t>({rd_is})) & 0x7FFu;')
-                if vit:
-                    out.append(f'            vi[{vit}] = {s + 2};')
-            elif hi7 == 0x28:
-                out.append(f'            const bool taken = (static_cast<int16_t>({rd_it}) == static_cast<int16_t>({rd_is}));')
-            elif hi7 == 0x29:
-                out.append(f'            const bool taken = (static_cast<int16_t>({rd_it}) != static_cast<int16_t>({rd_is}));')
-            elif hi7 == 0x2C:
-                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) < 0);')
-            elif hi7 == 0x2D:
-                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) > 0);')
-            elif hi7 == 0x2E:
-                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) <= 0);')
-            elif hi7 == 0x2F:
-                out.append(f'            const bool taken = (static_cast<int16_t>({rd_is}) >= 0);')
-            if p['prev_writes_vi']:
-                out.append('            m_viBranchBackupValid = false;')
-
-            out.append('            {')
-            out += emit_pair_body(p, '                ', emit_branch_eval=True)
-            out.append('            }')
-            if s + 1 < n:
-                out.append('            {')
-                out += emit_pair_body(pairs[s + 1], '                ')
-                out.append('            }')
-
-            if hi7 in (0x24, 0x25):
-                out.append('            if (__builtin_expect(cyc >= cycLimit, 0)) { m_cycle = cyc; m_state.pc = jTarget * 8u; return true; }')
-                out.append('            targetSlot = jTarget;')
-                out.append('            goto dispatch_target;')
-            else:
-                tgt = s + 1 + p['l_rel']
-                if 0 <= tgt < n:
-                    clear_tgt = '' if pairs[tgt]['l_br'] else 'm_viBranchBackupValid = false; '
-                    clear_ft = '' if (s + 2 < n and pairs[s + 2]['l_br']) else 'm_viBranchBackupValid = false; '
-                    if hi7 in (0x20, 0x21):
-                        if tgt <= s:
-                            out.append(f'            if (__builtin_expect(cyc >= cycLimit, 0)) {{ m_cycle = cyc; m_state.pc = {tgt * 8}u; return true; }}')
-                        out.append(f'            {clear_tgt}goto L_{tgt:04x};')
-                    else:
-                        if tgt <= s:
-                            out.append(f'            if (taken) {{ if (__builtin_expect(cyc >= cycLimit, 0)) {{ m_cycle = cyc; m_state.pc = {tgt * 8}u; return true; }} {clear_tgt}goto L_{tgt:04x}; }}')
-                        else:
-                            out.append(f'            if (taken) {{ {clear_tgt}goto L_{tgt:04x}; }}')
-                        if s + 2 < n:
-                            out.append(f'            {clear_ft}goto L_{s + 2:04x};')
-                        else:
-                            out.append(f'            m_cycle = cyc; m_state.pc = {(s + 2) * 8}u; return false;')
-                else:
-                    out.append(f'            m_cycle = cyc; m_state.pc = {tgt * 8}u; return false;')
-            out.append('        }')
-            continue
-
-        out.append('        {')
-        out += emit_pair_body(p, '            ')
-        out.append('        }')
-
-    out.append(f'        m_cycle = cyc; m_state.pc = {n * 8}u;')
-    out.append('        return false;')
-    out.append('dispatch_target:')
-    out.append('        switch (targetSlot) {')
-    for s in range(n):
-        clr = '' if pairs[s]['l_br'] else 'm_viBranchBackupValid = false; '
-        out.append(f'        case 0x{s:04x}u: {clr}goto L_{s:04x};')
-    out.append('        default: m_cycle = cyc; m_state.pc = targetSlot * 8u; return false;')
-    out.append('        }')
-    out.append('#undef FAST_ADVANCE')
+    out.extend(emit_overlay_cfg(programs))
     out.append('    };')
     return '\n'.join(out)
+
+
+def emit_overlay_cfg(programs):
+    out = []
+    # Group by the emitted operations, which include overlay-specific hazard
+    # and flag analysis. Equal instruction words alone are insufficient.
+    blocks = []
+    entries = []
+    for overlay, pairs in enumerate(programs, 1):
+        starts, offsets = block_offsets(pairs)
+        entry = []
+        for slot, pair in enumerate(pairs):
+            if slot == len(blocks):
+                blocks.append({})
+            code = tuple(emit_slot(slot, pairs, starts, offsets))
+            variants = blocks[slot]
+            if code not in variants:
+                variants[code] = []
+            variants[code].append(overlay)
+            entry.append((offsets[slot], pair['l_br']))
+        entries.append(entry)
+
+    # Direct edges within a common region need no overlay check. Select the
+    # destination at runtime only where paths from that region diverge.
+    labels = {}
+    for slot, variants in enumerate(blocks):
+        for version, overlays in enumerate(variants.values()):
+            for overlay in overlays:
+                labels[slot, overlay] = f'L_{slot:04x}_{version}'
+
+    def destination(slot, overlays):
+        choices = {labels[slot, overlay] for overlay in overlays}
+        return next(iter(choices)) if len(choices) == 1 else f'select_{slot:04x}'
+
+    for slot, variants in enumerate(blocks):
+        if len(variants) > 1:
+            out.append(f'select_{slot:04x}: switch (overlay) {{')
+            for overlays in variants.values():
+                cases = ' '.join(f'case {overlay}:' for overlay in overlays)
+                out.append(f'        {cases} goto {labels[slot, overlays[0]]};')
+            out.append('        default: __builtin_unreachable(); }')
+        for code, overlays in variants.items():
+            out.append(labels[slot, overlays[0]] + ':')
+            def bind(match):
+                return destination(int(match[1], 16), overlays)
+            out.extend(re.sub(r'L_([0-9a-f]{4})', bind, line) for line in code)
+
+    out.append('dispatch_target:')
+    out.append('        switch (targetSlot) {')
+    for slot in range(len(blocks)):
+        actions = {}
+        for overlay, entry in enumerate(entries, 1):
+            if slot < len(entry):
+                actions.setdefault(entry[slot], []).append(overlay)
+        out.append(f'        case {slot}u:')
+        select = len(actions) > 1 or sum(map(len, actions.values())) != len(programs)
+        if select:
+            out.append('            switch (overlay) {')
+        for (offset, branch), overlays in actions.items():
+            if select:
+                out.append('            ' + ' '.join(f'case {i}:' for i in overlays))
+            if offset:
+                out.append(f'            cyc -= {offset}u;')
+            if not branch:
+                out.append('            m_viBranchBackupValid = false;')
+            out.append(f'            goto {destination(slot, overlays)};')
+        if select:
+            out.append('            default: goto outsideProgram; }')
+    out.append('        }')
+    out.append('outsideProgram:')
+    out.append('        m_cycle = cyc; m_state.pc = targetSlot * 8u; return false;')
+    return out
 
 
 def generate_snippet(captures):
@@ -969,10 +1060,7 @@ def generate_snippet(captures):
 
     ordered = sorted(programs.items(), key=lambda kv: (kv[0][0], kv[0][1]))
     parts = ['    // Static whole-microprogram SSE4.1 recompiled VU1 fast path']
-    for idx, ((active_bytes, h), code) in enumerate(ordered, 1):
-        pairs = analyze_program(code)
-        parts.append(emit_program_lambda(h, pairs))
-        parts.append('')
+    parts.append(emit_program_lambda([analyze_program(code) for _, code in ordered]))
 
     max_bytes = max(ab for (ab, _), _ in ordered)
     parts.append(f'    if (m_unit == Unit::VU1 && vuCode && codeSize >= {max_bytes}u && !(m_state.pc & 7u)) {{')
@@ -999,13 +1087,7 @@ def generate_snippet(captures):
     parts.append('                }')
     parts.append('            }')
     parts.append('        }')
-    parts.append('        bool rcHandled = false;')
-    parts.append('        switch (s_rcMatch) {')
-    for idx, ((_, h), _) in enumerate(ordered, 1):
-        parts.append(f'        case {idx}: rcHandled = runRecompiled_{h:016x}(); break;')
-    parts.append('        default: break;')
-    parts.append('        }')
-    parts.append('        if (rcHandled) goto finished;')
+    parts.append('        if (s_rcMatch && runRecompiled(s_rcMatch)) goto finished;')
     parts.append('    }')
     return '\n'.join(parts) + '\n'
 
