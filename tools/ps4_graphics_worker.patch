@@ -1,0 +1,390 @@
+--- a/GradiusPs2Memory.cpp
++++ b/GradiusPs2Memory.cpp
+@@ -1,3 +1,5 @@
++#include "ps4/vif1_worker.h"
++namespace gfx = GradiusGraphics;
+ #include "runtime/ps2_memory.h"
+ #include "runtime/ps2_address.h"
+ #include "runtime/gs/gs_frontend.h"
+@@ -546,6 +548,7 @@
+
+ const uint8_t *PS2Memory::mapVuMemory(uint32_t physAddr, uint32_t size, uint32_t &offset, uint32_t &limit) const
+ {
++    if (physAddr >= PS2_VU1_CODE_BASE && physAddr < PS2_VU1_DATA_BASE + PS2_VU1_DATA_SIZE) gfx::wait();
+     auto mapRange = [&](uint32_t base, uint32_t rangeSize, const uint8_t *ptr) -> const uint8_t *
+     {
+         if (!ptr || physAddr < base)
+@@ -756,6 +759,7 @@
+
+     if (isGsPrivReg(address))
+     {
++        if (address < 0x12000100u || (address & ~7u) == 0x12001080u) gfx::wait();
+         uint32_t off = address & 7;
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+         if (regOff == kGsCsrRegOffset)
+@@ -766,7 +770,7 @@
+         uint64_t *reg = gsRegPtr(gs_regs, address);
+         if (!reg)
+             return 0;
+-        uint64_t val = *reg;
++        uint64_t val = __atomic_load_n(reg, __ATOMIC_RELAXED);
+         return (uint32_t)(val >> (off * 8));
+     }
+
+@@ -804,13 +808,14 @@
+
+     if (isGsPrivReg(address))
+     {
++        if (address < 0x12000100u || (address & ~7u) == 0x12001080u) gfx::wait();
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+         if (regOff == kGsCsrRegOffset)
+         {
+             return gs_regs.csr.load();
+         }
+         uint64_t *reg = gsRegPtr(gs_regs, address);
+-        return reg ? *reg : 0;
++        return reg ? __atomic_load_n(reg, __ATOMIC_RELAXED) : 0;
+     }
+
+     const bool scratch = isScratchpad(address);
+@@ -981,6 +986,13 @@
+
+     if (isGsPrivReg(address))
+     {
++        // A display update belongs after all earlier VIF/GIF work. Keep
++        // interrupt masks and BUSDIR on the EE, which owns both registers.
++        if (address < 0x12000100u && gfx::active() && !gfx::onWorker()) {
++            gfx::submit([this, address, value](gfx::Buffer &) { write32(address, value); });
++            return;
++        }
++        if ((address & ~7u) == 0x12001080u) gfx::wait();
+         uint32_t off = address & 7;
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+         if (regOff == kGsCsrRegOffset)
+@@ -992,8 +1004,8 @@
+         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
+         {
+             uint64_t mask = 0xFFFFFFFFULL << (off * 8);
+-            uint64_t newVal = (*reg & ~mask) | ((uint64_t)value << (off * 8));
+-            *reg = newVal;
++            uint64_t newVal = (__atomic_load_n(reg, __ATOMIC_RELAXED) & ~mask) | ((uint64_t)value << (off * 8));
++            __atomic_store_n(reg, newVal, __ATOMIC_RELAXED);
+         }
+         return;
+     }
+@@ -1041,6 +1053,13 @@
+
+     if (isGsPrivReg(address))
+     {
++        // A display update belongs after all earlier VIF/GIF work. Keep
++        // interrupt masks and BUSDIR on the EE, which owns both registers.
++        if (address < 0x12000100u && gfx::active() && !gfx::onWorker()) {
++            gfx::submit([this, address, value](gfx::Buffer &) { write64(address, value); });
++            return;
++        }
++        if ((address & ~7u) == 0x12001080u) gfx::wait();
+         const uint32_t regOff = (address - PS2_GS_PRIV_REG_BASE) & ~0x7u;
+         if (regOff == kGsCsrRegOffset)
+         {
+@@ -1050,7 +1069,7 @@
+         }
+         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
+         {
+-            *reg = value;
++            __atomic_store_n(reg, value, __ATOMIC_RELAXED);
+         }
+         return;
+     }
+@@ -1159,6 +1178,7 @@
+
+ bool PS2Memory::writeIORegister(uint32_t address, uint32_t value)
+ {
++    if ((address >= 0x10003000u && address < 0x10004000u) || (address & ~7u) == 0x12001080u) gfx::wait();
+     size_t timerIndex = 0u;
+     uint32_t timerOffset = 0u;
+     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
+@@ -1208,7 +1228,7 @@
+         else if (uint64_t *reg = gsRegPtr(gs_regs, address))
+         {
+             const uint64_t mask = 0xFFFFFFFFull << (off * 8u);
+-            *reg = (*reg & ~mask) | (static_cast<uint64_t>(value) << (off * 8u));
++            __atomic_store_n(reg, (__atomic_load_n(reg, __ATOMIC_RELAXED) & ~mask) | (static_cast<uint64_t>(value) << (off * 8u)), __ATOMIC_RELAXED);
+         }
+         m_gsWriteCount.fetch_add(1, std::memory_order_relaxed);
+         return true;
+@@ -1369,6 +1389,7 @@
+                     const int kMaxChainTags = 4096;
+                     std::vector<uint8_t> chainBuf;
+                     if (!g_dmaChainPool.empty()) { chainBuf = std::move(g_dmaChainPool.back()); g_dmaChainPool.pop_back(); }
++                    if (!chainBuf.capacity()) chainBuf = gfx::takeBuffer();
+                     chainBuf.clear();
+                     if (chainBuf.capacity() < (512u << 10)) chainBuf.reserve(512u << 10);
+
+@@ -2036,6 +2057,18 @@
+
+ void PS2Memory::processPendingTransfers()
+ {
++    const bool singleVifChain = m_pendingVif1Transfers.size() == 1 &&
++        !m_pendingVif1Transfers.front().chainData.empty() &&
++        m_pendingGifTransfers.empty() && m_pendingVif0Transfers.empty();
++    const bool singleGifChain = m_pendingGifTransfers.size() == 1 &&
++        !m_pendingGifTransfers.front().chainData.empty() &&
++        m_pendingVif1Transfers.empty() && m_pendingVif0Transfers.empty();
++    const bool queueVif = singleVifChain && gfx::canQueueVu();
++    const bool queueGif = singleGifChain && gfx::active();
++    if (!queueVif && !queueGif && (!m_pendingVif1Transfers.empty() ||
++        !m_pendingGifTransfers.empty() || !m_pendingVif0Transfers.empty()))
++        gfx::wait();
++
+     const bool hadGif = !m_pendingGifTransfers.empty();
+     uint32_t observedGifQwc = 0u;
+     for (const auto &transfer : m_pendingGifTransfers)
+@@ -2060,7 +2093,14 @@
+         {
+             m_seenGifCopy = true;
+             m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+-            submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
++            if (queueGif) {
++                gfx::submit([this](gfx::Buffer &bytes) {
++                    submitGifPacket(GifPathId::Path3, bytes.data(), bytes.size(), false);
++                    if (m_gifArbiter) m_gifArbiter->drain();
++                }, std::move(p.chainData));
++            } else {
++                submitGifPacket(GifPathId::Path3, p.chainData.data(), static_cast<uint32_t>(p.chainData.size()), false);
++            }
+         }
+         else if (p.qwc > 0)
+         {
+@@ -2181,7 +2221,14 @@
+     {
+         if (!p.chainData.empty())
+         {
+-            processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
++            if (queueVif) {
++                gfx::submit([this](gfx::Buffer &bytes) {
++                    processVIF1Data(bytes.data(), bytes.size());
++                    if (m_gifArbiter) m_gifArbiter->drain();
++                }, std::move(p.chainData), true);
++            } else {
++                processVIF1Data(p.chainData.data(), static_cast<uint32_t>(p.chainData.size()));
++            }
+         }
+         else if (p.qwc > 0)
+         {
+@@ -2235,7 +2282,7 @@
+     for (auto &p : m_pendingVif1Transfers) { if (p.chainData.capacity() > 0 && g_dmaChainPool.size() < 8) { p.chainData.clear(); g_dmaChainPool.push_back(std::move(p.chainData)); } }
+     m_pendingVif1Transfers.clear();
+
+-    if (m_gifArbiter)
++    if (!gfx::hasPending() && m_gifArbiter)
+         m_gifArbiter->drain();
+
+     static constexpr uint32_t GIF_CHANNEL = 0x1000A000;
+@@ -2356,6 +2403,7 @@
+
+ void PS2Memory::submitGifPacket(GifPathId pathId, const uint8_t *data, uint32_t sizeBytes, bool drainImmediately, bool path2DirectHl)
+ {
++    gfx::wait();
+     if (!data || sizeBytes < 16)
+         return;
+
+@@ -2414,6 +2462,15 @@
+
+ bool PS2Memory::tryProcessNativeGifImageUploadChain(GS &gs, uint32_t tadr, uint32_t chcr)
+ {
++    // These fast paths borrow guest RAM and update DMAC registers on success.
++    if (gfx::active() && !gfx::onWorker()) {
++        bool handled = false;
++        gfx::runAndWait([&](gfx::Buffer &) {
++            handled = tryProcessNativeGifImageUploadChain(gs, tadr, chcr);
++        });
++        return handled;
++    }
++
+     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
+     static constexpr uint32_t D_STAT = 0x1000E010u;
+     static constexpr uint32_t D_CTRL = 0x1000E000u;
+@@ -2588,6 +2645,7 @@
+     m_seenGifCopy = true;
+     m_gifCopyCount.fetch_add(1, std::memory_order_relaxed);
+     gs.uploadImageNative(setupRegs[0], setupRegs[1], setupRegs[2], setupRegs[3], imageData, imageBytes);
++    gfx::noteGifPacket();
+
+     m_ioRegisters[GIF_CHANNEL + 0x30u] = finalTadr;
+     m_ioRegisters[GIF_CHANNEL + 0x40u] = 0u;
+@@ -2610,6 +2668,15 @@
+
+ bool PS2Memory::tryProcessNativeGifPackedChain(GS &gs, uint32_t tadr, uint32_t chcr)
+ {
++    // These fast paths borrow guest RAM and update DMAC registers on success.
++    if (gfx::active() && !gfx::onWorker()) {
++        bool handled = false;
++        gfx::runAndWait([&](gfx::Buffer &) {
++            handled = tryProcessNativeGifPackedChain(gs, tadr, chcr);
++        });
++        return handled;
++    }
++
+     static constexpr uint32_t GIF_CHANNEL = 0x1000A000u;
+     static constexpr uint32_t D_STAT = 0x1000E010u;
+     static constexpr uint32_t D_CTRL = 0x1000E000u;
+@@ -2666,6 +2733,7 @@
+         return false;
+     if (!gs.processNativePackedGIFPacket(payload, payloadBytes))
+         return false;
++    gfx::noteGifPacket(true);
+
+     m_dmaStartCount.fetch_add(1, std::memory_order_relaxed);
+     m_seenGifCopy = true;
+@@ -2697,6 +2765,7 @@
+
+ uint32_t PS2Memory::readIORegister(uint32_t address)
+ {
++    if ((address >= 0x10003000u && address < 0x10004000u) || (address & ~7u) == 0x12001080u) gfx::wait();
+     size_t timerIndex = 0u;
+     uint32_t timerOffset = 0u;
+     if (decodeEeTimerRegister(address, timerIndex, timerOffset))
+--- a/GradiusVif1.cpp
++++ b/GradiusVif1.cpp
+@@ -1,3 +1,5 @@
++#include "ps4/vif1_worker.h"
++namespace gfx = GradiusGraphics;
+ #include "ps4/vif1_unpack.h"
+ #include <smmintrin.h>
+ // Based on Blackline Interactive implementation
+@@ -299,6 +301,13 @@
+
+ void PS2Memory::processVIF1Data(const uint8_t *data, uint32_t sizeBytes)
+ {
++    // FIFO writes and normal DMA borrow the caller's storage. Keep all VU1
++    // execution on its owner thread and return before that storage is reused.
++    if (gfx::active() && !gfx::onWorker()) {
++        gfx::runAndWait([=, this](gfx::Buffer &) { processVIF1Data(data, sizeBytes); });
++        return;
++    }
++
+     if (sizeBytes == 0u)
+         return;
+
+--- a/GradiusGraphicsRuntime.cpp
++++ b/GradiusGraphicsRuntime.cpp
+@@ -1,3 +1,5 @@
++#include "ps4/vif1_worker.h"
++namespace gfx = GradiusGraphics;
+ #include "ps2_runtime.h"
+ #include "ps2_log.h"
+ #include "ps2_stubs.h"
+@@ -750,41 +752,42 @@
+
+     m_gs.init(gsVram, static_cast<uint32_t>(PS2_GS_VRAM_SIZE), &m_memory.gs());
+     m_gifArbiter.setProcessPacketFn([this](const uint8_t *data, uint32_t size)
+-                                    { m_gs.processGIFPacket(data, size); });
++                                    {
++                                        m_gs.processGIFPacket(data, size);
++                                        gfx::noteGifPacket();
++                                    });
+     m_memory.setGifArbiter(&m_gifArbiter);
+     m_memory.setVu1MscalCallback([this](uint32_t startPC, uint32_t top, uint32_t itop)
+                                  {
+-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+-                                     if (!cpuContext)
+-                                     {
+-                                         cpuContext = &m_cpuContext;
++                                     R5900Context *cpuContext = nullptr;
++                                     if (!gfx::isolatedVu()) {
++                                         cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
++                                         if (!cpuContext) cpuContext = &m_cpuContext;
+                                      }
+-                                     m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+-                                     m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
++                                     const uint32_t fbrst = cpuContext ? cpuContext->vu0_fbrst : 0u;
++                                     m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
++                                     m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
+                                      m_vu1.execute(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                    m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                    m_gs, &m_memory, startPC, top, itop, 65536);
+-                                     cpuContext->vu0_vpu_stat =
++                                     if (cpuContext) cpuContext->vu0_vpu_stat =
+                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+     m_memory.setVu1MscntCallback([this](uint32_t top, uint32_t itop)
+                                  {
+-                                     R5900Context *cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
+-                                     if (!cpuContext)
+-                                     {
+-                                         cpuContext = &m_cpuContext;
++                                     R5900Context *cpuContext = nullptr;
++                                     if (!gfx::isolatedVu()) {
++                                         cpuContext = m_eeScheduler ? m_eeScheduler->currentContext() : nullptr;
++                                         if (!cpuContext) cpuContext = &m_cpuContext;
+                                      }
+-                                     m_vu1.state().dBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 10)) != 0u;
+-                                     m_vu1.state().tBitEnabled =
+-                                         (cpuContext->vu0_fbrst & (1u << 11)) != 0u;
++                                     const uint32_t fbrst = cpuContext ? cpuContext->vu0_fbrst : 0u;
++                                     m_vu1.state().dBitEnabled = (fbrst & (1u << 10)) != 0u;
++                                     m_vu1.state().tBitEnabled = (fbrst & (1u << 11)) != 0u;
+                                      m_vu1.resume(m_memory.getVU1Code(), PS2_VU1_CODE_SIZE,
+                                                   m_memory.getVU1Data(), PS2_VU1_DATA_SIZE,
+                                                   m_gs, &m_memory, top, itop, 65536);
+-                                     cpuContext->vu0_vpu_stat =
++                                     if (cpuContext) cpuContext->vu0_vpu_stat =
+                                          (cpuContext->vu0_vpu_stat & ~0x0600u) |
+                                          (m_vu1.state().stoppedByD ? 0x0200u : 0u) |
+                                          (m_vu1.state().stoppedByT ? 0x0400u : 0u); });
+--- a/GradiusGraphicsFrontend.cpp
++++ b/GradiusGraphicsFrontend.cpp
+@@ -508,13 +508,13 @@
+     GSPresentationRequest request{};
+     if (!m_privRegs)
+         return request;
+-    request.pmode = m_privRegs->pmode;
+-    request.smode2 = m_privRegs->smode2;
+-    request.dispfb1 = m_privRegs->dispfb1;
+-    request.display1 = m_privRegs->display1;
+-    request.dispfb2 = m_privRegs->dispfb2;
+-    request.display2 = m_privRegs->display2;
+-    request.bgcolor = m_privRegs->bgcolor;
++    request.pmode = __atomic_load_n(&m_privRegs->pmode, __ATOMIC_RELAXED);
++    request.smode2 = __atomic_load_n(&m_privRegs->smode2, __ATOMIC_RELAXED);
++    request.dispfb1 = __atomic_load_n(&m_privRegs->dispfb1, __ATOMIC_RELAXED);
++    request.display1 = __atomic_load_n(&m_privRegs->display1, __ATOMIC_RELAXED);
++    request.dispfb2 = __atomic_load_n(&m_privRegs->dispfb2, __ATOMIC_RELAXED);
++    request.display2 = __atomic_load_n(&m_privRegs->display2, __ATOMIC_RELAXED);
++    request.bgcolor = __atomic_load_n(&m_privRegs->bgcolor, __ATOMIC_RELAXED);
+     request.vsyncTick = m_privRegs->vsyncTick.load(std::memory_order_acquire);
+     request.contextFrames[0] = m_ctx[0].frame;
+     request.contextFrames[1] = m_ctx[1].frame;
+@@ -1500,23 +1500,23 @@
+     }
+     case 0x59:
+         if (m_privRegs)
+-            m_privRegs->dispfb1 = value;
++            __atomic_store_n(&m_privRegs->dispfb1, value, __ATOMIC_RELAXED);
+         break;
+     case 0x5a:
+         if (m_privRegs)
+-            m_privRegs->display1 = value;
++            __atomic_store_n(&m_privRegs->display1, value, __ATOMIC_RELAXED);
+         break;
+     case 0x5b:
+         if (m_privRegs)
+-            m_privRegs->dispfb2 = value;
++            __atomic_store_n(&m_privRegs->dispfb2, value, __ATOMIC_RELAXED);
+         break;
+     case 0x5c:
+         if (m_privRegs)
+-            m_privRegs->display2 = value;
++            __atomic_store_n(&m_privRegs->display2, value, __ATOMIC_RELAXED);
+         break;
+     case 0x5f:
+         if (m_privRegs)
+-            m_privRegs->bgcolor = value;
++            __atomic_store_n(&m_privRegs->bgcolor, value, __ATOMIC_RELAXED);
+         break;
+     default:
+         break;

@@ -95,6 +95,13 @@ kernel image, module directory and local disc for shadPS4. Linux CMake accepts
 the same captures as a quoted semicolon-separated `GRADIUS_VU_NATIVE` list and
 uses `GRADIUS_VU_LIMIT` for the combined instruction budget. Counts for identical upper and lower words are summed across addresses and captures.
 
+The PS4 build also supports an experimental graphics worker. An empty
+`/data/gradius-v-threaded-graphics` file enables it at the next launch.
+Remove the file and relaunch to return to serial graphics. In shadPS4 this
+file belongs in the title's emulated `/data` directory. The worker moves
+owned DMA chain buffers into a bounded queue and preserves both native GIF
+paths. See the latest Stage 1 measurements in [EXPERIMENT.md](EXPERIMENT.md).
+
 In a Vulkan-enabled build the window uses the GPU by default. Set `GRADIUS_GS=cpu` to select the CPU rasterizer, or `GRADIUS_GS=vulkan` to require Vulkan at startup. The local profile contains disc-derived microinstructions. Keep it and the generated source in the build directory. The default Linux build specializes the 256 most frequently issued instruction pairs. A known pair uses the same handler wherever the game uploads it. Other pairs use the interpreter. Set `-DGRADIUS_VU_NATIVE=` to build the interpreter alone.
 
 With GCC, the specialized VU1 code can also use compiler profile feedback. Keep the same build directory and VU instruction profile for both builds. On the training run, enter the stage to exercise gameplay and close the window normally so GCC writes its counters.

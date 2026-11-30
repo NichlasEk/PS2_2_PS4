@@ -218,7 +218,15 @@ fast = """            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= siz
             {
                 const uint8_t *srcBase = data + pos;
                 bool unpackedFast = false;
-                if (cl >= wl && !maskEnable && (vif1_regs.mode & 3u) == 0u)
+                if (cl == wl && maskEnable && vl == 0 && (vn == 1 || vn == 2) && (vif1_regs.mode & 3u) == 0u)
+                {
+                    if (vn == 1)
+                        unpackMasked32<2>(m_vu1Data, vuAddr, srcBase, writeVectorCount, wl, vif1_regs.mask, vif1_regs.row, vif1_regs.col);
+                    else
+                        unpackMasked32<3>(m_vu1Data, vuAddr, srcBase, writeVectorCount, wl, vif1_regs.mask, vif1_regs.row, vif1_regs.col);
+                    unpackedFast = true;
+                }
+                else if (cl >= wl && !maskEnable && (vif1_regs.mode & 3u) == 0u)
                 {
                     const bool contig = (cl == wl);
                     if (vn == 3u && vl == 0u) // V4-32
@@ -287,11 +295,29 @@ fast = """            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= siz
                     }
                 }
                 uint32_t srcIndex = 0u;
+                uint32_t nextCycle = 0, nextDest = vuAddr;
                 for (uint32_t writeIndex = 0; !unpackedFast && writeIndex < writeVectorCount; ++writeIndex)"""
 assert anchor in s, "VIF1 UNPACK anchor not found"
-s = '#include <smmintrin.h>\n' + s.replace(anchor, fast, 1)
+s = '#include "ps4/vif1_unpack.h"\n#include <smmintrin.h>\n' + s.replace(anchor, fast, 1)
+start = s.index("                    const uint32_t cyclePos = writeIndex % wl;", s.index(fast))
+end = s.index("                    uint32_t destOff", start)
+s = s[:start] + """                    const uint32_t cyclePos = nextCycle;
+                    const uint32_t destVec = nextDest & 0x3ffu;
+                    const bool sourceAvailable = cyclePos < cl;
+                    ++nextDest;
+                    if (++nextCycle == wl)
+                    {
+                        nextCycle = 0;
+                        if (cl > wl) nextDest += cl - wl;
+                    }
+
+""" + s[end:]
 Path(sys.argv[2]).write_text(s)
 PYVIF
+
+cp "$rt/src/lib/ps2_runtime.cpp" "$out/gen/GradiusGraphicsRuntime.cpp"
+cp "$rt/src/lib/gs/gs_frontend.cpp" "$out/gen/GradiusGraphicsFrontend.cpp"
+patch --silent -d "$out/gen" -p1 < "$PWD/tools/ps4_graphics_worker.patch"
 
 bash tools/build_movie_decoder.sh
 cp build/movie-decoder/libmpeg2-0.5.1/COPYING "$out/app0/libmpeg2-COPYING"
@@ -366,7 +392,7 @@ RT_SRCS=(
     "$rt/src/lib/game_overrides.cpp"
     "$out/gen/GradiusGifArbiter.cpp"
     "$rt/src/lib/gs/ps2_gs_memory.cpp"
-    "$rt/src/lib/gs/gs_frontend.cpp"
+    "$out/gen/GradiusGraphicsFrontend.cpp"
     "$rt/src/lib/ps2_audio.cpp"
     "$rt/src/lib/ps2_audio_vag.cpp"
     "$rt/src/lib/ps2_iop_host.cpp"
@@ -374,7 +400,7 @@ RT_SRCS=(
     "$rt/src/lib/ps2_pad.cpp"
     "$rt/src/lib/ps2_rom_device.cpp"
     "$rt/src/lib/ps2_vfs.cpp"
-    "$rt/src/lib/ps2_runtime.cpp"
+    "$out/gen/GradiusGraphicsRuntime.cpp"
     "$rt/src/lib/games_database.cpp"
     "$rt/src/lib/Kernel/Stubs/Audio.cpp"
     "$rt/src/lib/Kernel/Stubs/CD.cpp"
@@ -420,6 +446,7 @@ done
 
 # --- PS4 platform + GNM GPU backend + Game bridge + EE pages ---
 GAME_CXX_SRCS=(
+    "$PWD/src/ps4/vif1_worker.cpp"
     "$PWD/src/ps4/gs_gnm_backend.cpp"
     "$PWD/src/ps4/ps4_platform.cpp"
     "$PWD/src/ps4/movie_player.cpp"

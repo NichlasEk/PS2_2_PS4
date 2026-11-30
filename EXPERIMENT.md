@@ -428,3 +428,27 @@ The full-game test uses the same timed input on serial Wayland shadPS4 runs. Rat
 The B run reached the ring backdrop and enemy formation seen at +93.00 s in the control at +87.68 s. Between the matching +79.93 and +93.00 s control landmarks the rates were 38.66 and 51.58 changed images/s respectively. In the A runs the last landmark moved from +92.96 to +88.80 s. Some intermediate image correlations matched the wrong sequence, so only visually matched endpoints were used. Most of the full-game improvement comes from recognizing the complete ring program. The deadline build is faster in all four host replays and slightly faster in the full 30-second gameplay window. The per-cycle build recorded a higher rate in the last ten seconds.
 
 Selected full-build eboot SHA-256 is facd06d7a5fd6ac2fc07b2c195e746111b38aeaffcb10cdaa857eb91328e70aa. The original eboot is preserved at build/phase60/control.bin. The latest profile also shows the VIF1 command processor consuming 4.7% of EE CPU samples, including the general UNPACK loop's per-vector integer divide. The route measured gameplay in shadPS4. Physical PS4 and FMV performance remain unmeasured.
+
+### Stage 1 DMA ownership, graphics worker and masked VIF1 UNPACK
+
+Measured on shadPS4 with the same scripted input and 60 Hz image capture. Rates count changed images per second from launch. Runs can reach different game states at a given timestamp. The control was the eboot from 1628410, preserved locally at `build/chain-worker/control.bin`.
+
+| Build or routing | +60–90 s | +75–85 s | +85–95 s |
+|---|---:|---:|---:|
+| Control A | 55.90 | 51.3 | 53.3 |
+| Control B | 56.20 | 50.7 | 53.9 |
+| Wait for graphics on display writes | 32.17 | 29.5 | 29.1 |
+| Prototype deferring all display and GS control writes, A | 58.57 | 57.4 | 52.6 |
+| Same prototype, B | 57.43 | 54.8 | 53.5 |
+| Final eboot, serial default | 55.77 | 50.7 | 52.6 |
+| Same final eboot, worker enabled | 56.33 | 54.0 | 53.3 |
+
+The broad prototype reached the matched ring-combat landmark at +92.16 s against +92.95 s in control A. Between corresponding landmarks it produced 56.12 and 55.24 changed images/s respectively. Deferring interrupt-mask writes also changes when the EE sees them. The opt-in implementation keeps those writes on the EE and synchronizes guest-visible dependencies.
+
+The single-producer queue moves owned DMA vectors without another payload copy and recycles their allocations. VIF1 calls that need the live CPU context and native GIF paths that borrow guest memory complete before the EE resumes. Ordered DISPFB writes let independent EE work proceed. Earlier synchronous display writes cost roughly 0.45–0.56 seconds per second. Near the end of the instrumented run, the EE wrote each DISPFB about 60 times/s, the presentation loop observed 29–30 swaps and about 30 activity-driven latches per second at 60 VBlanks/s, and the producer spent 43–56 microseconds/s entering or waiting for queue space. In the same capture the last three one-second windows from +92 to +95 s contained 60, 42 and 30 changed images. The correspondence suggests tracing the identity and completion time of each submitted framebuffer through to presentation. A register write alone does not identify a distinct finished image.
+
+The new masked V2-32/V3-32 paths process contiguous mode-0 vectors with SSE4.1. The generic loop advances the cycle and destination incrementally. In seven pinned host microbenchmarks over 4,915,200 masked vectors, median runtime fell from 130.573 to 13.926 ms. Two runs of the serial VIF-only prototype produced 55.63 and 56.53 changed images/s in the +60–90 s window.
+
+Host differential checks compared the VIF registers and all 16 KiB of VU memory for 4,096 randomized UNPACK commands. The queue replay supplied 256 captured VU calls plus mixed GIF traffic. Serial and threaded paths matched across VU state, VU memory, 1,970 packets and 276 DMA completions. The three native GIF tests also passed with the worker enabled. The existing memory/GS/VU suite passed 211/214 on both builds with the same three FMAC failures.
+
+The final serial and opt-in captures used the identical eboot, SHA-256 `696aa5dfc08394153c4bd187b9167d99a50106d3340844c4dcdd5b3bbc4e8da2`. The two captures reached the control's +92.95 s landmark at +92.86 and +93.87 s. The worker's final 30-second average was slightly higher but earlier integrated variants varied substantially, including 48.20 with batch publication and 37.00 with host thread affinity fixed. Serial remains the default. Neither physical PS4 gameplay nor FMV was measured in this experiment.
