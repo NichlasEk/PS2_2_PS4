@@ -358,14 +358,32 @@ def analyze_program(code: bytes):
         p = pairs[s]
         p['flag_dead'] = (p['u_flags'] and not live_out[s] and not p['e_bit'] and not p['l_br'])
 
-    # Track which (reg, lanes) can EVER be written via reserveVfWrite (non-direct)
+    # Track which (reg, lanes) can EVER be written via reserveVfWrite (non-direct).
+    # Any later write to the same (reg, lanes) must also go through the pipeline so
+    # an older in-flight write can never commit after a newer direct write (WAW hazard,
+    # e.g. MUL.xyzw vf20,vf0,vf0x followed by MUL.w vf20,vf0,vf0).
     non_direct_regs = [0] * 32
-    for s in range(pair_count):
-        p = pairs[s]
-        if p['u_write'][0] and not p['upper_direct']:
-            non_direct_regs[p['u_write'][0]] |= p['u_write'][1]
-        if p['l_write'][0] and not p['lower_direct']:
-            non_direct_regs[p['l_write'][0]] |= p['l_write'][1]
+    changed_nd = True
+    while changed_nd:
+        changed_nd = False
+        for s in range(pair_count):
+            p = pairs[s]
+            u_reg, u_lanes = p['u_write']
+            l_reg, l_lanes = p['l_write']
+            if u_reg and p['upper_direct'] and (non_direct_regs[u_reg] & u_lanes):
+                p['upper_direct'] = False
+                changed_nd = True
+            if l_reg and p['lower_direct'] and (non_direct_regs[l_reg] & l_lanes):
+                p['lower_direct'] = False
+                changed_nd = True
+            if u_reg and not p['upper_direct']:
+                if (non_direct_regs[u_reg] & u_lanes) != u_lanes:
+                    non_direct_regs[u_reg] |= u_lanes
+                    changed_nd = True
+            if l_reg and not p['lower_direct']:
+                if (non_direct_regs[l_reg] & l_lanes) != l_lanes:
+                    non_direct_regs[l_reg] |= l_lanes
+                    changed_nd = True
 
     for s in range(pair_count):
         p = pairs[s]
@@ -1142,7 +1160,7 @@ def generate_snippet(captures, kernel_image=None):
     parts.append('                }')
     parts.append('            }')
     parts.append('        }')
-    parts.append('        if (s_rcMatch && m_state.pc != 0x01d0u && runRecompiled(s_rcMatch)) goto finished;')
+    parts.append('        if (s_rcMatch && runRecompiled(s_rcMatch)) goto finished;')
     parts.append('    }')
     return '\n'.join(parts) + '\n'
 
