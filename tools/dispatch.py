@@ -162,74 +162,93 @@ def generate(elf, offset, base, build, statement):
             old.unlink()
     dispatch = []
     for page, items in groups.items():
-        page_set = {pc for pc, _ in items}
-        page_special = [sp for sp in sorted(special_pcs) if (sp >> 16) == page]
-        ind_special_chk = ''.join(f' || target == 0x{sp:x}u' for sp in page_special)
-        body = []
+        # Split each 64 KiB file into 2 KiB static sub-functions (~100 blocks each)
+        # so browser WASM Clang 8 compiles every page in a few seconds at -O2.
+        subgroups = {}
         for pc, lines in items:
-            no_chain = pc in special_pcs
-            block_src = '\n'.join(lines)
-            touches_r0 = ('r[0].' in block_src or 'r[0] =' in block_src or 'vu_qmfc2(0,' in block_src or 'merge_unaligned' in block_src)
-            r0_clear = 'r[0] = (Reg){0, 0}; ' if touches_r0 else ''
-            may_touch_dev = ('read_guest' in block_src or 'write_guest' in block_src or 'store_zero' in block_src or 'merge_unaligned' in block_src or 'vu_lqc2' in block_src or 'vu_sqc2' in block_src)
-            dev_chk = ' || device_touched' if may_touch_dev else ''
-            rewritten = []
-            for line in lines:
-                m_b = re_branch.match(line)
-                m_d = re_direct.match(line)
-                if m_b:
-                    t_pc = int(m_b.group(1), 16)
-                    f_pc = int(m_b.group(2), 16)
-                    can_t = (not no_chain) and (t_pc in page_set) and (t_pc not in special_pcs)
-                    can_f = (not no_chain) and (f_pc in page_set) and (f_pc not in special_pcs)
-                    if can_t and can_f:
-                        rewritten.append(
-                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0)) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
-                            f'if (taken) goto L_{t_pc:x}; else goto L_{f_pc:x};'
-                        )
-                    elif can_t:
-                        rewritten.append(
-                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || !taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
-                            f'goto L_{t_pc:x};'
-                        )
-                    elif can_f:
-                        rewritten.append(
-                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
-                            f'goto L_{f_pc:x};'
-                        )
+            subgroups.setdefault(pc >> 11, []).append((pc, lines))
+        sub_defs = []
+        sub_dispatch = []
+        for sub, sitems in subgroups.items():
+            sub_set = {pc for pc, _ in sitems}
+            sub_special = [sp for sp in sorted(special_pcs) if (sp >> 11) == sub]
+            ind_special_chk = ''.join(f' || target == 0x{sp:x}u' for sp in sub_special)
+            body = []
+            for pc, lines in sitems:
+                no_chain = pc in special_pcs
+                block_src = '\n'.join(lines)
+                touches_r0 = ('r[0].' in block_src or 'r[0] =' in block_src or 'vu_qmfc2(0,' in block_src or 'merge_unaligned' in block_src)
+                r0_clear = 'r[0] = (Reg){0, 0}; ' if touches_r0 else ''
+                may_touch_dev = ('read_guest' in block_src or 'write_guest' in block_src or 'store_zero' in block_src or 'merge_unaligned' in block_src or 'vu_lqc2' in block_src or 'vu_sqc2' in block_src)
+                dev_chk = ' || device_touched' if may_touch_dev else ''
+                rewritten = []
+                for line in lines:
+                    m_b = re_branch.match(line)
+                    m_d = re_direct.match(line)
+                    if m_b:
+                        t_pc = int(m_b.group(1), 16)
+                        f_pc = int(m_b.group(2), 16)
+                        can_t = (not no_chain) and (t_pc in sub_set) and (t_pc not in special_pcs)
+                        can_f = (not no_chain) and (f_pc in sub_set) and (f_pc not in special_pcs)
+                        if can_t and can_f:
+                            rewritten.append(
+                                f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0)) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                                f'if (taken) goto L_{t_pc:x}; else goto L_{f_pc:x};'
+                            )
+                        elif can_t:
+                            rewritten.append(
+                                f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || !taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                                f'goto L_{t_pc:x};'
+                            )
+                        elif can_f:
+                            rewritten.append(
+                                f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                                f'goto L_{f_pc:x};'
+                            )
+                        else:
+                            rewritten.append(f'*rem = budget - 1; {line}')
+                    elif m_d:
+                        t_pc = int(m_d.group(1), 16)
+                        if (not no_chain) and (t_pc in sub_set) and (t_pc not in special_pcs):
+                            rewritten.append(
+                                f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0)) {{ *rem = budget; return 0x{t_pc:x}u; }} '
+                                f'goto L_{t_pc:x};'
+                            )
+                        else:
+                            rewritten.append(f'*rem = budget - 1; {line}')
+                    elif line == 'return target;':
+                        if not no_chain:
+                            rewritten.append(
+                                f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || (target >> 11) != {sub}u{ind_special_chk}) '
+                                f'{{ *rem = budget; return target; }} pc = target; goto dispatch;'
+                            )
+                        else:
+                            rewritten.append('*rem = budget - 1; return target;')
+                    elif 'return ' in line:
+                        rewritten.append(line.replace('return ', '*rem = budget - 1; return ', 1))
                     else:
-                        rewritten.append(f'*rem = budget - 1; {line}')
-                elif m_d:
-                    t_pc = int(m_d.group(1), 16)
-                    if (not no_chain) and (t_pc in page_set) and (t_pc not in special_pcs):
-                        rewritten.append(
-                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0)) {{ *rem = budget; return 0x{t_pc:x}u; }} '
-                            f'goto L_{t_pc:x};'
-                        )
-                    else:
-                        rewritten.append(f'*rem = budget - 1; {line}')
-                elif line == 'return target;':
-                    if not no_chain:
-                        rewritten.append(
-                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || (target >> 16) != {page}u{ind_special_chk}) '
-                            f'{{ *rem = budget; return target; }} pc = target; goto dispatch;'
-                        )
-                    else:
-                        rewritten.append('*rem = budget - 1; return target;')
-                elif 'return ' in line:
-                    rewritten.append(line.replace('return ', '*rem = budget - 1; return ', 1))
-                else:
-                    rewritten.append(line)
-            body.extend([f'case 0x{pc:x}: L_{pc:x}: {{', *rewritten, '}'])
+                        rewritten.append(line)
+                body.extend([f'case 0x{pc:x}: L_{pc:x}: {{', *rewritten, '}'])
+            sub_name = f'run_sub_{sub:x}'
+            sub_defs.extend([
+                f'static __attribute__((noinline)) unsigned {sub_name}(unsigned pc, unsigned *rem, unsigned *syscall_pc, unsigned *unknown_pc) {{',
+                'unsigned budget = *rem;',
+                'dispatch: switch (pc) {',
+                *body,
+                'default: *unknown_pc = pc; *rem = budget - 1; return pc;',
+                '}',
+                '}',
+            ])
+            sub_dispatch.append(f'case {sub}u: return {sub_name}(pc, rem, syscall_pc, unknown_pc);')
         name = f'run_page_{page:x}'
         signature = f'unsigned {name}(unsigned pc, unsigned *rem, unsigned *syscall_pc, unsigned *unknown_pc)'
         write(output / f'{name}.c', '\n'.join([
             '#include "dispatch_state.h"',
+            *sub_defs,
             signature + ' {',
-            'unsigned budget = *rem;',
-            'dispatch: switch (pc) {',
-            *body,
-            'default: *unknown_pc = pc; *rem = budget - 1; return pc;',
+            'switch (pc >> 11) {',
+            *sub_dispatch,
+            'default: *unknown_pc = pc; *rem = *rem - 1; return pc;',
             '}',
             '}',
             '',

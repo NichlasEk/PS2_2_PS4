@@ -57,7 +57,7 @@ def emit_dispatch(profiles, limit):
     for hi, lo in words:
         label = f'op_{hi:08x}_{lo:08x}'
         keys.append(f'        {{0x{hi:08x}{lo:08x}ull, &&{label}}},')
-        cases += [label + ':', f'        if (!nativeIssue.template operator()<{lo}u, {hi}u>()) goto finished;',
+        cases += [label + ':', f'        if (!nativeIssue(std::integral_constant<uint32_t, {lo}u>{{}}, std::integral_constant<uint32_t, {hi}u>{{}})) goto finished;',
                   '        continue;']
     setup = """
     struct NativeOpcode { uint64_t words; void *entry; };
@@ -236,7 +236,9 @@ def generate(core, vu, profile, limit, recomp_captures=None, kernel_image=None):
 ''' + issue + '    };\n'
     ops += native_decoder(core, (vu / 'ps2_vu1_detail.h').read_text())
     ops += '''
-    auto nativeIssue = [&]<uint32_t lo, uint32_t hi>() __attribute__((noinline)) {
+    auto nativeIssue = [&](auto loTag, auto hiTag) __attribute__((noinline)) {
+        constexpr uint32_t lo = decltype(loTag)::value;
+        constexpr uint32_t hi = decltype(hiTag)::value;
         static constexpr auto decoded = NativeDecoder::decodeInstructionPair(lo, hi);
         return issue(decoded, [&]() __attribute__((always_inline)) {
             // Keep source registers visible to both halves until retirement.
@@ -251,7 +253,7 @@ def generate(core, vu, profile, limit, recomp_captures=None, kernel_image=None):
             auto &masks = vuMasks(this);
             const uint8_t safeFlags = masks.safeDirect[(m_state.pc >> 3) & 2047u];
             float *upperResult = nullptr, *lowerResult = nullptr;
-            if constexpr (upperWrite.reg) {
+            if constexpr (upperWrite.reg != 0) {
                 if (__builtin_expect((safeFlags & 1u) != 0u, 1))
                     upperResult = m_state.vf[upperWrite.reg];
                 else

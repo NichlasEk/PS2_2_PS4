@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="sv">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EutherPort · Gradius V PS4 Installer</title>
+<style>
+  :root { --bg:#08101c; --panel:#101c2e; --accent:#38d6ff; --gold:#ffd84d; --ok:#4ce882; --err:#ff5e6c; --text:#eaf3ff; --muted:#93aac7; }
+  * { box-sizing:border-box; }
+  body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:radial-gradient(circle at top,#132844,var(--bg)); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }
+  .card { width:100%; max-width:760px; background:var(--panel); border:1px solid rgba(56,214,255,.35); border-radius:16px; padding:28px; box-shadow:0 24px 60px rgba(0,0,0,.55); }
+  h1 { margin:0 0 6px; font-size:26px; color:var(--gold); letter-spacing:.5px; }
+  .sub { margin:0 0 20px; color:var(--muted); font-size:14px; }
+  .drop { border:2px dashed rgba(56,214,255,.5); border-radius:12px; padding:34px 20px; text-align:center; cursor:pointer; transition:.2s; background:rgba(56,214,255,.04); }
+  .drop.drag { border-color:var(--gold); background:rgba(255,216,77,.09); }
+  .drop strong { display:block; font-size:17px; margin-bottom:6px; color:var(--accent); }
+  .btn { display:inline-block; margin-top:12px; padding:10px 20px; border-radius:8px; border:0; background:var(--accent); color:#041220; font-weight:700; cursor:pointer; font-size:14px; }
+  .btn:disabled { opacity:.45; cursor:not-allowed; }
+  .bar-wrap { margin-top:20px; background:#091321; border-radius:999px; height:14px; overflow:hidden; border:1px solid rgba(255,255,255,.1); }
+  .bar { height:100%; width:0%; background:linear-gradient(90deg,var(--accent),var(--ok)); transition:width .2s; }
+  .phase { margin-top:12px; font-weight:600; font-size:15px; }
+  .log { margin-top:14px; background:#070e18; border-radius:10px; padding:12px; font-family:ui-monospace,Consolas,monospace; font-size:12px; color:#b8d0ea; max-height:220px; overflow:auto; white-space:pre-wrap; }
+  .ok { color:var(--ok); }
+  .err { color:var(--err); }
+</style>
+</head>
+<body>
+<div class="card">
+  <h1>EutherPort · Gradius V PS4</h1>
+  <p class="sub">All kompilering sker lokalt i din webbläsare från din egen lagliga <strong>Gradius V (SLUS-20712)</strong> ISO/BIN — ingen upphovsrättsskyddad spelkod distribueras i installern.</p>
+  <div id="drop" class="drop">
+    <strong>Släpp din GRADIUS_V.iso (eller .bin) här</strong>
+    <div>Stöder både ISO (2048 B/sektor) och rå BIN (2352 B/sektor) för NTSC-U SLUS-20712</div>
+    <button id="pickBtn" class="btn" type="button">Välj ISO / BIN-fil</button>
+    <input id="fileInput" type="file" accept=".iso,.bin" hidden>
+  </div>
+  <div class="bar-wrap"><div id="bar" class="bar"></div></div>
+  <div id="phase" class="phase">Väntar på GRADIUS_V.iso...</div>
+  <div id="log" class="log">Redo. Öppna sidan i Firefox eller Chrome på samma nätverk som din PS4.</div>
+</div>
+
+<script>
+const ELF_SHA = '3ac1210c3679c95b459bd49ee8b837517b474ad2521594137a7e831dc4d75bcb';
+const dropEl = document.getElementById('drop');
+const fileInput = document.getElementById('fileInput');
+const pickBtn = document.getElementById('pickBtn');
+const barEl = document.getElementById('bar');
+const phaseEl = document.getElementById('phase');
+const logEl = document.getElementById('log');
+
+function log(msg, cls) {
+    const line = document.createElement('div');
+    if (cls) line.className = cls;
+    line.textContent = '[' + new Date().toLocaleTimeString() + '] ' + msg;
+    logEl.appendChild(line);
+    logEl.scrollTop = logEl.scrollHeight;
+}
+function setProgress(pct, text) {
+    barEl.style.width = Math.max(0, Math.min(100, pct)) + '%';
+    if (text) phaseEl.textContent = text;
+}
+async function sha256Hex(buf) {
+    const d = await crypto.subtle.digest('SHA-256', buf);
+    return Array.from(new Uint8Array(d)).map(b => b.toString(16).padStart(2, '0')).join('');
+}
+
+async function extractElfFromFile(file) {
+    const readSlice = async (pos, len) => new Uint8Array(await file.slice(pos, pos + len).arrayBuffer());
+    let stride = 2048, skip = 0, rootSec = 0, rootLen = 0;
+    for (const [st, sk] of [[2048, 0], [2352, 24]]) {
+        const pvd = await readSlice(16 * st + sk, 2048);
+        if (pvd.length >= 166 && pvd[0] === 1 && pvd[1] === 67 && pvd[2] === 68 && pvd[3] === 48 && pvd[4] === 48 && pvd[5] === 49 && pvd[6] === 1) {
+            stride = st; skip = sk;
+            const dv = new DataView(pvd.buffer, pvd.byteOffset);
+            rootSec = dv.getUint32(156 + 2, true);
+            rootLen = dv.getUint32(156 + 10, true);
+            break;
+        }
+    }
+    if (!rootLen) throw new Error('Ingen giltig ISO 9660-skiva hittades i filen.');
+    const readExtent = async (sec, size) => {
+        const out = new Uint8Array(size);
+        let off = 0, rem = size, s = sec;
+        while (rem > 0) {
+            const n = Math.min(rem, 2048);
+            out.set(await readSlice(s * stride + skip, n), off);
+            off += n; rem -= n; s++;
+        }
+        return out;
+    };
+    const dir = await readExtent(rootSec, rootLen);
+    const dv = new DataView(dir.buffer, dir.byteOffset);
+    const dec = new TextDecoder('ascii');
+    let pos = 0, elfSec = 0, elfLen = 0;
+    while (pos < dir.length) {
+        const len = dir[pos];
+        if (!len) { pos = (Math.floor(pos / 2048) + 1) * 2048; continue; }
+        const nameLen = dir[pos + 32];
+        const name = dec.decode(dir.subarray(pos + 33, pos + 33 + nameLen)).split(';')[0].toUpperCase();
+        if (name === 'SLUS_207.12') {
+            elfSec = dv.getUint32(pos + 2, true);
+            elfLen = dv.getUint32(pos + 10, true);
+            break;
+        }
+        pos += len;
+    }
+    if (!elfLen) throw new Error('SLUS_207.12 hittades inte på skivan (kräver Gradius V NTSC-U).');
+    return await readExtent(elfSec, elfLen);
+}
+
+// IndexedDB cache for compiled .o files (resume-safe)
+function openCache() {
+    return new Promise((resolve) => {
+        const req = indexedDB.open('eutherport-gradius-v-v1', 1);
+        req.onupgradeneeded = () => req.result.createObjectStore('objects');
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => resolve(null);
+    });
+}
+function idbGet(db, key) {
+    if (!db) return Promise.resolve(null);
+    return new Promise(r => { const q = db.transaction('objects').objectStore('objects').get(key); q.onsuccess = () => r(q.result || null); q.onerror = () => r(null); });
+}
+function idbPut(db, key, val) {
+    if (!db) return Promise.resolve();
+    return new Promise(r => { const tx = db.transaction('objects', 'readwrite'); tx.objectStore('objects').put(val, key); tx.oncomplete = () => r(); tx.onerror = () => r(); });
+}
+
+function runWorkerOnce(msg) {
+    return new Promise((resolve, reject) => {
+        const w = new Worker('/build/worker.js');
+        w.onmessage = (ev) => {
+            if (ev.data.status) { log(ev.data.status); return; }
+            w.terminate();
+            if (ev.data.ok) resolve(ev.data);
+            else reject(new Error(ev.data.error));
+        };
+        w.onerror = (e) => { w.terminate(); reject(e); };
+        w.postMessage(msg);
+    });
+}
+
+async function uploadBlob(url, blob, label, basePct, spanPct) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url);
+        xhr.upload.onprogress = (ev) => {
+            if (ev.lengthComputable) {
+                const p = ev.loaded / ev.total;
+                setProgress(basePct + p * spanPct, `Skickar ${label} till PS4 (${(ev.loaded / 1048576).toFixed(1)} / ${(ev.total / 1048576).toFixed(1)} MB)...`);
+            }
+        };
+        xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve(xhr.responseText) : reject(new Error(`Uppladdning av ${label} misslyckades (${xhr.status}): ${xhr.responseText}`));
+        xhr.onerror = () => reject(new Error(`Nätverksfel vid uppladdning av ${label}`));
+        xhr.send(blob);
+    });
+}
+
+async function handleFile(file) {
+    pickBtn.disabled = true;
+    try {
+        const baseUrl = location.origin;
+        setProgress(2, 'Läser SLUS_207.12 från skivavbilden...');
+        log(`Vald fil: ${file.name} (${(file.size / 1048576).toFixed(1)} MB)`);
+        const elfBytes = await extractElfFromFile(file);
+        const elfSha = await sha256Hex(elfBytes);
+        if (elfSha !== ELF_SHA) throw new Error('Fel SLUS_207.12 SHA-256: ' + elfSha);
+        log('SLUS_207.12 verifierad (NTSC-U).', 'ok');
+
+        // 1. Translate EE + VU1 in WASI Python
+        setProgress(6, 'Översätter EE- och VU1-kod i webbläsaren...');
+        const tr = await runWorkerOnce({ type: 'translate', id: 1, baseUrl, elfBytes });
+        const generated = tr.out;
+        const kernelImage = generated['kernel-image.bin'];
+        log(`Översättning klar (${Object.keys(generated).length} genererade filer).`, 'ok');
+
+        // 2. Fetch expected object hashes & compile all 59 units across parallel Web Workers
+        const objTsv = await (await fetch('/build/objects.tsv')).text();
+        const expectedObjs = {};
+        for (const line of objTsv.trim().split('\n')) {
+            const [name, sz, sha] = line.trim().split(/\s+/);
+            if (name) expectedObjs[name] = { size: Number(sz), sha };
+        }
+        const incFiles = {};
+        for (const [k, v] of Object.entries(generated)) {
+            if (k.endsWith('.inc') || k.endsWith('.h')) incFiles['gen/' + k.split('/').pop()] = v;
+        }
+        const jobs = [];
+        for (const objName of Object.keys(expectedObjs)) {
+            if (objName === 'startup_probe.o') {
+                jobs.push({ mode: 'startup', unit: 'startup_probe.c', objName, extraFiles: incFiles });
+            } else if (objName.includes('GradiusVu1Unity')) {
+                jobs.push({ mode: 'vu1', unit: 'GradiusVu1Unity.cpp', objName, extraFiles: { 'gen/GradiusVu1Unity.cpp': generated['GradiusVu1Unity.cpp'] } });
+            } else {
+                const cName = objName.slice(0, -2) + '.c';
+                jobs.push({ mode: 'page', unit: cName, objName, extraFiles: { ['gen/' + cName]: generated['dispatch/' + cName] } });
+            }
+        }
+        // Put biggest jobs first (GradiusVu1Unity + run_page_10) for optimal parallel scheduling
+        jobs.sort((a, b) => (b.mode === 'vu1' ? 1 : 0) - (a.mode === 'vu1' ? 1 : 0));
+
+        const db = await openCache();
+        const compiled = {};
+        const pending = [];
+        for (const j of jobs) {
+            const exp = expectedObjs[j.objName];
+            const cached = await idbGet(db, j.objName + ':' + exp.sha);
+            if (cached && cached.byteLength === exp.size) {
+                compiled[j.objName] = new Uint8Array(cached);
+            } else {
+                pending.push(j);
+            }
+        }
+        let doneCount = jobs.length - pending.length;
+        if (doneCount > 0) log(`Återanvänder ${doneCount}/${jobs.length} cachelagrade objekt från IndexedDB.`);
+
+        const nWorkers = Math.max(2, Math.min(8, navigator.hardwareConcurrency || 4, pending.length || 1));
+        if (pending.length > 0) {
+            log(`Kompilerar ${pending.length} objekt i ${nWorkers} parallella Web Workers...`);
+            let nextIdx = 0;
+            const runSlot = () => new Promise((resolve, reject) => {
+                const w = new Worker('/build/worker.js');
+                const dispatchNext = () => {
+                    if (nextIdx >= pending.length) { w.terminate(); resolve(); return; }
+                    const j = pending[nextIdx++];
+                    w.postMessage({ type: 'compile', id: nextIdx, baseUrl, ...j });
+                };
+                w.onmessage = async (ev) => {
+                    if (!ev.data.ok) { w.terminate(); reject(new Error(ev.data.error)); return; }
+                    const { objName, bytes, sha } = ev.data;
+                    const exp = expectedObjs[objName];
+                    if (exp && sha !== exp.sha) {
+                        w.terminate();
+                        reject(new Error(`SHA-256 mismatch för ${objName}: ${sha} != ${exp.sha}`));
+                        return;
+                    }
+                    compiled[objName] = bytes;
+                    await idbPut(db, objName + ':' + sha, bytes);
+                    doneCount++;
+                    setProgress(12 + (doneCount / jobs.length) * 58, `Kompilerar spelkod (${doneCount}/${jobs.length})...`);
+                    dispatchNext();
+                };
+                w.onerror = (e) => { w.terminate(); reject(e); };
+                dispatchNext();
+            });
+            await Promise.all(Array.from({ length: nWorkers }, runSlot));
+        }
+        log('Alla 59 objekt kompilerade och verifierade!', 'ok');
+
+        // 3. Link + convert to PS4 FSELF eboot.bin
+        setProgress(72, 'Länkar PS4 eboot.bin (LLD + create-fself)...');
+        const linkRes = await runWorkerOnce({ type: 'link', id: 2, baseUrl, objects: compiled });
+        const expExe = (await (await fetch('/build/executable.tsv')).text()).trim().split(/\s+/);
+        if (linkRes.sha !== expExe[1]) throw new Error(`eboot.bin SHA-256 mismatch: ${linkRes.sha} != ${expExe[1]}`);
+        log(`eboot.bin skapad och verifierad (${(linkRes.eboot.length / 1048576).toFixed(1)} MB).`, 'ok');
+
+        // 4. Upload GRADIUS_V.iso, kernel-image.bin, and eboot.bin to PS4
+        await uploadBlob('/upload/iso', file, 'GRADIUS_V.iso', 76, 14);
+        log('GRADIUS_V.iso sparad på PS4 (/data/gradius-v/GRADIUS_V.iso).', 'ok');
+        await uploadBlob('/upload/kernel-image.bin', new Blob([kernelImage]), 'kernel-image.bin', 90, 3);
+        await uploadBlob('/upload/eboot.bin', new Blob([linkRes.eboot]), 'eboot.bin', 93, 7);
+
+        setProgress(100, 'KLART! Öppna Package Installer på PS4 och installera EutherPort-GradiusV-SLUS20712.pkg');
+        log('Gradius V PS4-paketet är byggt och verifierat i /data/pkg/EutherPort-GradiusV-SLUS20712.pkg!', 'ok');
+    } catch (err) {
+        log('FEL: ' + (err && err.message || err), 'err');
+        phaseEl.textContent = 'Bygget avbröts — se loggen nedan.';
+        pickBtn.disabled = false;
+    }
+}
+
+pickBtn.onclick = () => fileInput.click();
+fileInput.onchange = () => { if (fileInput.files[0]) handleFile(fileInput.files[0]); };
+dropEl.ondragover = (e) => { e.preventDefault(); dropEl.classList.add('drag'); };
+dropEl.ondragleave = () => dropEl.classList.remove('drag');
+dropEl.ondrop = (e) => { e.preventDefault(); dropEl.classList.remove('drag'); if (e.dataTransfer.files[0]) handleFile(e.dataTransfer.files[0]); };
+</script>
+</body>
+</html>
