@@ -166,9 +166,10 @@ function idbPut(db, key, val) {
     return new Promise(r => { const tx = db.transaction('objects', 'readwrite'); tx.objectStore('objects').put(val, key); tx.oncomplete = () => r(); tx.onerror = () => r(); });
 }
 
+const WORKER_URL = '/build/worker.js?v=3';
 function runWorkerOnce(msg) {
     return new Promise((resolve, reject) => {
-        const w = new Worker('/build/worker.js');
+        const w = new Worker(WORKER_URL);
         w.onmessage = (ev) => {
             if (ev.data.status) { log(ev.data.status); return; }
             w.terminate();
@@ -280,7 +281,7 @@ async function handleFile(file) {
             log(`Kompilerar ${pending.length} objekt i ${nWorkers} parallella Web Workers...`);
             let nextIdx = 0;
             const runSlot = () => new Promise((resolve, reject) => {
-                const w = new Worker('/build/worker.js');
+                const w = new Worker(WORKER_URL);
                 let sentInit = false;
                 const dispatchNext = () => {
                     if (nextIdx >= pending.length) { w.terminate(); resolve(); return; }

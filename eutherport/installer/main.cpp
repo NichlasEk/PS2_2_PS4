@@ -83,10 +83,12 @@ bool sendFile(int fd, const std::string& path, const char* ctype) {
     if (!GetFileSize(path, sz)) return false;
     FILE* f = fopen(path.c_str(), "rb");
     if (!f) return false;
+    const bool is_static_blob = (path.size() >= 3 && path.compare(path.size() - 3, 3, ".gz") == 0);
     char hdr[512];
     int hn = std::snprintf(hdr, sizeof(hdr),
-        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %llu\r\nCache-Control: public, max-age=3600\r\nConnection: close\r\n\r\n",
-        ctype, static_cast<unsigned long long>(sz));
+        "HTTP/1.1 200 OK\r\nContent-Type: %s\r\nContent-Length: %llu\r\nCache-Control: %s\r\nConnection: close\r\n\r\n",
+        ctype, static_cast<unsigned long long>(sz),
+        is_static_blob ? "public, max-age=3600" : "no-store");
     bool ok = (hn > 0) && sendAll(fd, hdr, static_cast<size_t>(hn));
     std::vector<uint8_t> buf(65536);
     while (ok) {
