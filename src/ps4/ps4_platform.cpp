@@ -97,6 +97,10 @@ pthread_t g_audioThread{};
 bool g_audioThreadStarted = false;
 
 void *audioThreadProc(void *) {
+  {
+    using SetAffFn = int32_t (*)(OrbisPthread, uint64_t);
+    reinterpret_cast<SetAffFn>(scePthreadSetaffinity)(scePthreadSelf(), 1ull << 5u);
+  }
   alignas(16) int16_t pcm[kAudioGrain * 2u];
   while (g_audioRunning.load(std::memory_order_acquire)) {
     AudioCallback cb = g_audioCb.load(std::memory_order_acquire);

@@ -10,6 +10,12 @@
 #include <thread>
 #ifdef __ORBIS__
 #include <orbis/libkernel.h>
+static inline void pinCurrentThreadToCore(unsigned core) {
+    using SetAffFn = int32_t (*)(OrbisPthread, uint64_t);
+    reinterpret_cast<SetAffFn>(scePthreadSetaffinity)(scePthreadSelf(), 1ull << core);
+}
+#else
+static inline void pinCurrentThreadToCore(unsigned) {}
 #endif
 
 namespace GradiusGraphics {
@@ -44,8 +50,8 @@ struct GsBatchJob {
 
 class GsQueue {
     static constexpr unsigned capacity = 32;
-    static constexpr size_t kBatchFlushBytes = 32768;
-    static constexpr uint32_t kBatchFlushPackets = 64;
+    static constexpr size_t kBatchFlushBytes = 65536;
+    static constexpr uint32_t kBatchFlushPackets = 128;
 
     std::array<GsBatchJob, capacity> slots;
     std::mutex mutex;
@@ -61,6 +67,7 @@ class GsQueue {
     uint32_t stagingPackets = 0;
 
     void run() {
+        pinCurrentThreadToCore(3u);
         consumingGs = true;
         for (;;) {
             unsigned idx = 0;
@@ -193,6 +200,7 @@ class Queue {
     std::thread worker;
 
     void run() {
+        pinCurrentThreadToCore(2u);
         consuming = true;
         for (;;) {
             Job job;

@@ -529,6 +529,10 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   }
 
   void flushWorkerLoop() {
+    {
+      using SetAffFn = int32_t (*)(OrbisPthread, uint64_t);
+      reinterpret_cast<SetAffFn>(scePthreadSetaffinity)(scePthreadSelf(), 1ull << 4u);
+    }
     while (true) {
       FlushJob job;
       {
