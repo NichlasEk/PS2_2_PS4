@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="sv">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -9,8 +9,12 @@
   * { box-sizing:border-box; }
   body { margin:0; font-family:system-ui,-apple-system,Segoe UI,Roboto,sans-serif; background:radial-gradient(circle at top,#132844,var(--bg)); color:var(--text); min-height:100vh; display:flex; align-items:center; justify-content:center; padding:24px; }
   .card { width:100%; max-width:760px; background:var(--panel); border:1px solid rgba(56,214,255,.35); border-radius:16px; padding:28px; box-shadow:0 24px 60px rgba(0,0,0,.55); }
-  h1 { margin:0 0 6px; font-size:26px; color:var(--gold); letter-spacing:.5px; }
-  .sub { margin:0 0 20px; color:var(--muted); font-size:14px; }
+  .top { display:flex; align-items:center; justify-content:space-between; gap:12px; margin-bottom:6px; }
+  h1 { margin:0; font-size:26px; color:var(--gold); letter-spacing:.5px; }
+  .lang { display:flex; gap:6px; }
+  .lang button { padding:5px 10px; border-radius:6px; border:1px solid rgba(56,214,255,.4); background:transparent; color:var(--muted); font-weight:700; cursor:pointer; font-size:12px; }
+  .lang button.active { background:var(--accent); color:#041220; border-color:var(--accent); }
+  .sub { margin:0 0 20px; color:var(--muted); font-size:14px; line-height:1.45; }
   .drop { border:2px dashed rgba(56,214,255,.5); border-radius:12px; padding:34px 20px; text-align:center; cursor:pointer; transition:.2s; background:rgba(56,214,255,.04); }
   .drop.drag { border-color:var(--gold); background:rgba(255,216,77,.09); }
   .drop strong { display:block; font-size:17px; margin-bottom:6px; color:var(--accent); }
@@ -19,28 +23,100 @@
   .bar-wrap { margin-top:20px; background:#091321; border-radius:999px; height:14px; overflow:hidden; border:1px solid rgba(255,255,255,.1); }
   .bar { height:100%; width:0%; background:linear-gradient(90deg,var(--accent),var(--ok)); transition:width .2s; }
   .phase { margin-top:12px; font-weight:600; font-size:15px; }
-  .log { margin-top:14px; background:#070e18; border-radius:10px; padding:12px; font-family:ui-monospace,Consolas,monospace; font-size:12px; color:#b8d0ea; max-height:220px; overflow:auto; white-space:pre-wrap; }
+  .log { margin-top:14px; background:#070e18; border-radius:10px; padding:12px; font-family:ui-monospace,Consolas,monospace; font-size:12px; color:#b8d0ea; max-height:240px; overflow:auto; white-space:pre-wrap; }
   .ok { color:var(--ok); }
   .err { color:var(--err); }
 </style>
 </head>
 <body>
 <div class="card">
-  <h1>EutherPort · Gradius V PS4</h1>
-  <p class="sub">All kompilering sker lokalt i din webbläsare från din egen lagliga <strong>Gradius V (SLUS-20712)</strong> ISO/BIN — ingen upphovsrättsskyddad spelkod distribueras i installern.</p>
+  <div class="top">
+    <h1>EutherPort · Gradius V PS4</h1>
+    <div class="lang">
+      <button id="langEn" class="active" type="button">EN</button>
+      <button id="langSv" type="button">SV</button>
+    </div>
+  </div>
+  <p id="subText" class="sub"></p>
   <div id="drop" class="drop">
-    <strong>Släpp din GRADIUS_V.iso (eller .bin) här</strong>
-    <div>Stöder både ISO (2048 B/sektor) och rå BIN (2352 B/sektor) för NTSC-U SLUS-20712</div>
-    <button id="pickBtn" class="btn" type="button">Välj ISO / BIN-fil</button>
+    <strong id="dropTitle"></strong>
+    <div id="dropSub"></div>
+    <button id="pickBtn" class="btn" type="button"></button>
     <input id="fileInput" type="file" accept=".iso,.bin" hidden>
   </div>
   <div class="bar-wrap"><div id="bar" class="bar"></div></div>
-  <div id="phase" class="phase">Väntar på GRADIUS_V.iso...</div>
-  <div id="log" class="log">Redo. Öppna sidan i Firefox eller Chrome på samma nätverk som din PS4.</div>
+  <div id="phase" class="phase"></div>
+  <div id="log" class="log"></div>
 </div>
 
 <script>
-const ELF_SHA = '3ac1210c3679c95b459bd49ee8b837517b474ad2521594137a7e831dc4d75bcb';
+const I18N = {
+    en: {
+        sub: 'All recompilation happens locally in your browser from your own legal <strong>Gradius V (SLUS-20712)</strong> ISO/BIN — zero copyrighted game code or assets are distributed in this installer.',
+        dropTitle: 'Drop your GRADIUS_V.iso (or .bin) here',
+        dropSub: 'Supports both cooked ISO (2048 B/sector) and raw BIN (2352 B/sector) for NTSC-U SLUS-20712',
+        pick: 'Choose ISO / BIN file',
+        waiting: 'Waiting for GRADIUS_V.iso...',
+        readyLog: 'Ready. Open this page in Firefox or Chrome on the same network as your PS4.',
+        selected: (n, mb) => `Selected file: ${n} (${mb} MB)`,
+        readingElf: 'Reading SLUS_207.12 from disc image...',
+        noIso: 'No valid ISO 9660 disc found in this file.',
+        noElf: 'SLUS_207.12 not found on disc (requires Gradius V NTSC-U).',
+        badElf: (h) => 'Unsupported SLUS_207.12 SHA-256: ' + h,
+        elfOk: 'SLUS_207.12 verified (NTSC-U).',
+        translating: 'Translating EE + VU1 code in browser (~45s)...',
+        translated: (n) => `Translation complete (${n} generated files).`,
+        cached: (a, b) => `Reusing ${a}/${b} cached objects from IndexedDB.`,
+        fetchingClang: 'Loading WASM Clang compiler (once)...',
+        fetchingLog: 'Downloading clang.gz, memfs.gz and headers.tar.gz from PS4...',
+        compilingLog: (n, w) => `Compiling ${n} objects across ${w} parallel Web Workers...`,
+        compilingPhase: (a, b) => `Compiling game code (${a}/${b})...`,
+        compiledOk: 'All 59 objects compiled and verified!',
+        linking: 'Linking PS4 eboot.bin (LLD + create-fself)...',
+        ebootOk: (mb) => `eboot.bin created and verified (${mb} MB).`,
+        uploading: (lbl, cur, tot) => `Uploading ${lbl} to PS4 (${cur} / ${tot} MB)...`,
+        isoSaved: 'GRADIUS_V.iso saved on PS4 (/data/gradius-v/GRADIUS_V.iso).',
+        donePhase: 'DONE! Open Package Installer on PS4 and install EutherPort-GradiusV-SLUS20712.pkg',
+        doneLog: 'Gradius V PS4 package built and verified at /data/pkg/EutherPort-GradiusV-SLUS20712.pkg!',
+        aborted: 'Build aborted — see log below.',
+        errPrefix: 'ERROR: ',
+    },
+    sv: {
+        sub: 'All kompilering sker lokalt i din webbläsare från din egen lagliga <strong>Gradius V (SLUS-20712)</strong> ISO/BIN — ingen upphovsrättsskyddad spelkod distribueras i installern.',
+        dropTitle: 'Släpp din GRADIUS_V.iso (eller .bin) här',
+        dropSub: 'Stöder både ISO (2048 B/sektor) och rå BIN (2352 B/sektor) för NTSC-U SLUS-20712',
+        pick: 'Välj ISO / BIN-fil',
+        waiting: 'Väntar på GRADIUS_V.iso...',
+        readyLog: 'Redo. Öppna sidan i Firefox eller Chrome på samma nätverk som din PS4.',
+        selected: (n, mb) => `Vald fil: ${n} (${mb} MB)`,
+        readingElf: 'Läser SLUS_207.12 från skivavbilden...',
+        noIso: 'Ingen giltig ISO 9660-skiva hittades i filen.',
+        noElf: 'SLUS_207.12 hittades inte på skivan (kräver Gradius V NTSC-U).',
+        badElf: (h) => 'Fel SLUS_207.12 SHA-256: ' + h,
+        elfOk: 'SLUS_207.12 verifierad (NTSC-U).',
+        translating: 'Översätter EE- och VU1-kod i webbläsaren (~45s)...',
+        translated: (n) => `Översättning klar (${n} genererade filer).`,
+        cached: (a, b) => `Återanvänder ${a}/${b} cachelagrade objekt från IndexedDB.`,
+        fetchingClang: 'Laddar WASM Clang-kompilator (en gång)...',
+        fetchingLog: 'Hämtar clang.gz, memfs.gz och headers.tar.gz från PS4...',
+        compilingLog: (n, w) => `Kompilerar ${n} objekt i ${w} parallella Web Workers...`,
+        compilingPhase: (a, b) => `Kompilerar spelkod (${a}/${b})...`,
+        compiledOk: 'Alla 59 objekt kompilerade och verifierade!',
+        linking: 'Länkar PS4 eboot.bin (LLD + create-fself)...',
+        ebootOk: (mb) => `eboot.bin skapad och verifierad (${mb} MB).`,
+        uploading: (lbl, cur, tot) => `Skickar ${lbl} till PS4 (${cur} / ${tot} MB)...`,
+        isoSaved: 'GRADIUS_V.iso sparad på PS4 (/data/gradius-v/GRADIUS_V.iso).',
+        donePhase: 'KLART! Öppna Package Installer på PS4 och installera EutherPort-GradiusV-SLUS20712.pkg',
+        doneLog: 'Gradius V PS4-paketet är byggt och verifierat i /data/pkg/EutherPort-GradiusV-SLUS20712.pkg!',
+        aborted: 'Bygget avbröts — se loggen nedan.',
+        errPrefix: 'FEL: ',
+    },
+};
+
+let lang = localStorage.getItem('eutherport_lang') || 'en';
+const t = () => I18N[lang] || I18N.en;
+let building = false;
+
 const dropEl = document.getElementById('drop');
 const fileInput = document.getElementById('fileInput');
 const pickBtn = document.getElementById('pickBtn');
@@ -48,7 +124,28 @@ const barEl = document.getElementById('bar');
 const phaseEl = document.getElementById('phase');
 const logEl = document.getElementById('log');
 
+function applyLang() {
+    document.documentElement.lang = lang;
+    document.getElementById('langEn').classList.toggle('active', lang === 'en');
+    document.getElementById('langSv').classList.toggle('active', lang === 'sv');
+    document.getElementById('subText').innerHTML = t().sub;
+    document.getElementById('dropTitle').textContent = t().dropTitle;
+    document.getElementById('dropSub').textContent = t().dropSub;
+    pickBtn.textContent = t().pick;
+    if (!building) {
+        phaseEl.textContent = t().waiting;
+        if (!logEl.dataset.started) logEl.textContent = t().readyLog;
+    }
+}
+document.getElementById('langEn').onclick = () => { lang = 'en'; localStorage.setItem('eutherport_lang', lang); applyLang(); };
+document.getElementById('langSv').onclick = () => { lang = 'sv'; localStorage.setItem('eutherport_lang', lang); applyLang(); };
+applyLang();
+
+const ELF_SHA = '3ac1210c3679c95b459bd49ee8b837517b474ad2521594137a7e831dc4d75bcb';
+const WORKER_URL = '/build/worker.js?v=4';
+
 function log(msg, cls) {
+    logEl.dataset.started = '1';
     const line = document.createElement('div');
     if (cls) line.className = cls;
     line.textContent = '[' + new Date().toLocaleTimeString() + '] ' + msg;
@@ -59,6 +156,7 @@ function setProgress(pct, text) {
     barEl.style.width = Math.max(0, Math.min(100, pct)) + '%';
     if (text) phaseEl.textContent = text;
 }
+
 const SHA_K = new Uint32Array([
     0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
     0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
@@ -117,7 +215,7 @@ async function extractElfFromFile(file) {
             break;
         }
     }
-    if (!rootLen) throw new Error('Ingen giltig ISO 9660-skiva hittades i filen.');
+    if (!rootLen) throw new Error(t().noIso);
     const readExtent = async (sec, size) => {
         const out = new Uint8Array(size);
         let off = 0, rem = size, s = sec;
@@ -144,11 +242,10 @@ async function extractElfFromFile(file) {
         }
         pos += len;
     }
-    if (!elfLen) throw new Error('SLUS_207.12 hittades inte på skivan (kräver Gradius V NTSC-U).');
+    if (!elfLen) throw new Error(t().noElf);
     return await readExtent(elfSec, elfLen);
 }
 
-// IndexedDB cache for compiled .o files (resume-safe)
 function openCache() {
     return new Promise((resolve) => {
         const req = indexedDB.open('eutherport-gradius-v-v1', 1);
@@ -166,7 +263,6 @@ function idbPut(db, key, val) {
     return new Promise(r => { const tx = db.transaction('objects', 'readwrite'); tx.objectStore('objects').put(val, key); tx.oncomplete = () => r(); tx.onerror = () => r(); });
 }
 
-const WORKER_URL = '/build/worker.js?v=3';
 function runWorkerOnce(msg) {
     return new Promise((resolve, reject) => {
         const w = new Worker(WORKER_URL);
@@ -188,34 +284,34 @@ async function uploadBlob(url, blob, label, basePct, spanPct) {
         xhr.upload.onprogress = (ev) => {
             if (ev.lengthComputable) {
                 const p = ev.loaded / ev.total;
-                setProgress(basePct + p * spanPct, `Skickar ${label} till PS4 (${(ev.loaded / 1048576).toFixed(1)} / ${(ev.total / 1048576).toFixed(1)} MB)...`);
+                setProgress(basePct + p * spanPct, t().uploading(label, (ev.loaded / 1048576).toFixed(1), (ev.total / 1048576).toFixed(1)));
             }
         };
-        xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve(xhr.responseText) : reject(new Error(`Uppladdning av ${label} misslyckades (${xhr.status}): ${xhr.responseText}`));
-        xhr.onerror = () => reject(new Error(`Nätverksfel vid uppladdning av ${label}`));
+        xhr.onload = () => xhr.status >= 200 && xhr.status < 300 ? resolve(xhr.responseText) : reject(new Error(`Upload failed (${label}, HTTP ${xhr.status}): ${xhr.responseText}`));
+        xhr.onerror = () => reject(new Error(`Network error uploading ${label}`));
         xhr.send(blob);
     });
 }
 
 async function handleFile(file) {
+    building = true;
     pickBtn.disabled = true;
+    const activeWorkers = new Set();
     try {
         const baseUrl = location.origin;
-        setProgress(2, 'Läser SLUS_207.12 från skivavbilden...');
-        log(`Vald fil: ${file.name} (${(file.size / 1048576).toFixed(1)} MB)`);
+        setProgress(2, t().readingElf);
+        log(t().selected(file.name, (file.size / 1048576).toFixed(1)));
         const elfBytes = await extractElfFromFile(file);
-        const elfSha = await sha256Hex(elfBytes);
-        if (elfSha !== ELF_SHA) throw new Error('Fel SLUS_207.12 SHA-256: ' + elfSha);
-        log('SLUS_207.12 verifierad (NTSC-U).', 'ok');
+        const elfSha = sha256Hex(elfBytes);
+        if (elfSha !== ELF_SHA) throw new Error(t().badElf(elfSha));
+        log(t().elfOk, 'ok');
 
-        // 1. Translate EE + VU1 in WASI Python
-        setProgress(6, 'Översätter EE- och VU1-kod i webbläsaren...');
+        setProgress(6, t().translating);
         const tr = await runWorkerOnce({ type: 'translate', id: 1, baseUrl, elfBytes });
         const generated = tr.out;
         const kernelImage = generated['kernel-image.bin'];
-        log(`Översättning klar (${Object.keys(generated).length} genererade filer).`, 'ok');
+        log(t().translated(Object.keys(generated).length), 'ok');
 
-        // 2. Fetch expected object hashes & compile all 59 units across parallel Web Workers
         const objTsv = await (await fetch('/build/objects.tsv')).text();
         const expectedObjs = {};
         for (const line of objTsv.trim().split('\n')) {
@@ -229,43 +325,43 @@ async function handleFile(file) {
         const jobs = [];
         for (const objName of Object.keys(expectedObjs)) {
             if (objName === 'startup_probe.o') {
-                jobs.push({ mode: 'startup', unit: 'startup_probe.c', objName, extraFiles: incFiles });
+                jobs.push({ mode: 'startup', unit: 'startup_probe.c', objName, extraFiles: incFiles, retries: 0 });
             } else if (objName.includes('GradiusVu1Unity')) {
-                jobs.push({ mode: 'vu1', unit: 'GradiusVu1Unity.cpp', objName, extraFiles: { 'gen/GradiusVu1Unity.cpp': generated['GradiusVu1Unity.cpp'] } });
+                jobs.push({ mode: 'vu1', unit: 'GradiusVu1Unity.cpp', objName, extraFiles: { 'gen/GradiusVu1Unity.cpp': generated['GradiusVu1Unity.cpp'] }, retries: 0 });
             } else {
                 const cName = objName.slice(0, -2) + '.c';
-                jobs.push({ mode: 'page', unit: cName, objName, extraFiles: { ['gen/' + cName]: generated['dispatch/' + cName] } });
+                jobs.push({ mode: 'page', unit: cName, objName, extraFiles: { ['gen/' + cName]: generated['dispatch/' + cName] }, retries: 0 });
             }
         }
-        // Put biggest jobs first (GradiusVu1Unity + run_page_10) for optimal parallel scheduling
         jobs.sort((a, b) => (b.mode === 'vu1' ? 1 : 0) - (a.mode === 'vu1' ? 1 : 0));
 
         const db = await openCache();
         const compiled = {};
-        const pending = [];
+        const queue = [];
         for (const j of jobs) {
             const exp = expectedObjs[j.objName];
             const cached = await idbGet(db, j.objName + ':' + exp.sha);
             if (cached && cached.byteLength === exp.size) {
                 compiled[j.objName] = new Uint8Array(cached);
             } else {
-                pending.push(j);
+                queue.push(j);
             }
         }
-        let doneCount = jobs.length - pending.length;
-        if (doneCount > 0) log(`Återanvänder ${doneCount}/${jobs.length} cachelagrade objekt från IndexedDB.`);
+        let doneCount = jobs.length - queue.length;
+        if (doneCount > 0) log(t().cached(doneCount, jobs.length));
 
-        const nWorkers = Math.max(2, Math.min(8, navigator.hardwareConcurrency || 4, pending.length || 1));
-        if (pending.length > 0) {
-            setProgress(11, 'Laddar WASM Clang-kompilator (en gång)...');
-            log('Hämtar clang.gz, memfs.gz och headers.tar.gz från PS4...');
+        let memfsMod = null;
+        // Cap at 4 parallel WASM Clang workers to keep Firefox tab memory well below 2 GB
+        const nWorkers = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 4, queue.length || 1));
+        if (queue.length > 0) {
+            setProgress(11, t().fetchingClang);
+            log(t().fetchingLog);
             const fetchGz = async (u) => new Uint8Array(await new Response((await fetch(u)).body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
             const memfsBytes = await fetchGz('/build/memfs.gz');
             const clangBytes = await fetchGz('/build/clang.gz');
             const hdrTarBytes = await fetchGz('/build/headers.tar.gz');
-            const memfsMod = await WebAssembly.compile(memfsBytes);
+            memfsMod = await WebAssembly.compile(memfsBytes);
             const clangMod = await WebAssembly.compile(clangBytes);
-            // Parse headers.tar once on main thread
             const headers = {};
             const dec = new TextDecoder();
             for (let off = 0; off + 512 <= hdrTarBytes.length; ) {
@@ -278,59 +374,77 @@ async function handleFile(file) {
                 if (ty === 0 || ty === 48) headers[name] = hdrTarBytes.slice(off, off + sz);
                 off += Math.ceil(sz / 512) * 512;
             }
-            log(`Kompilerar ${pending.length} objekt i ${nWorkers} parallella Web Workers...`);
-            let nextIdx = 0;
+            log(t().compilingLog(queue.length, nWorkers));
+            let failed = false;
             const runSlot = () => new Promise((resolve, reject) => {
-                const w = new Worker(WORKER_URL);
-                let sentInit = false;
-                const dispatchNext = () => {
-                    if (nextIdx >= pending.length) { w.terminate(); resolve(); return; }
-                    const j = pending[nextIdx++];
-                    const payload = { type: 'compile', id: nextIdx, baseUrl, ...j };
-                    if (!sentInit) { payload.memfsMod = memfsMod; payload.clangMod = clangMod; payload.headers = headers; sentInit = true; }
-                    w.postMessage(payload);
-                };
-                w.onmessage = async (ev) => {
-                    if (!ev.data.ok) { w.terminate(); reject(new Error(ev.data.error)); return; }
-                    const { objName, bytes, sha } = ev.data;
-                    const exp = expectedObjs[objName];
-                    if (exp && sha !== exp.sha) {
-                        w.terminate();
-                        reject(new Error(`SHA-256 mismatch för ${objName}: ${sha} != ${exp.sha}`));
-                        return;
+                let w = null;
+                let currentJob = null;
+                const spawnAndDispatch = () => {
+                    if (failed) { if (w) { w.terminate(); activeWorkers.delete(w); } resolve(); return; }
+                    if (queue.length === 0) { if (w) { w.terminate(); activeWorkers.delete(w); } resolve(); return; }
+                    currentJob = queue.shift();
+                    if (!w) {
+                        w = new Worker(WORKER_URL);
+                        activeWorkers.add(w);
+                        w.onmessage = async (ev) => {
+                            if (!ev.data.ok) {
+                                w.terminate(); activeWorkers.delete(w); w = null;
+                                if (currentJob.retries < 1 && !failed) {
+                                    currentJob.retries++;
+                                    log(`Retrying ${currentJob.unit}...`);
+                                    queue.push(currentJob);
+                                    spawnAndDispatch();
+                                    return;
+                                }
+                                failed = true;
+                                reject(new Error(ev.data.error));
+                                return;
+                            }
+                            const { objName, bytes, sha } = ev.data;
+                            const exp = expectedObjs[objName];
+                            if (exp && sha !== exp.sha) {
+                                failed = true;
+                                reject(new Error(`SHA-256 mismatch for ${objName}: ${sha} != ${exp.sha}`));
+                                return;
+                            }
+                            compiled[objName] = bytes;
+                            await idbPut(db, objName + ':' + sha, bytes);
+                            doneCount++;
+                            setProgress(12 + (doneCount / jobs.length) * 58, t().compilingPhase(doneCount, jobs.length));
+                            spawnAndDispatch();
+                        };
+                        w.onerror = (e) => { failed = true; reject(e); };
+                        w.postMessage({ type: 'compile', id: doneCount, baseUrl, memfsMod, clangMod, headers, ...currentJob });
+                    } else {
+                        w.postMessage({ type: 'compile', id: doneCount, baseUrl, ...currentJob });
                     }
-                    compiled[objName] = bytes;
-                    await idbPut(db, objName + ':' + sha, bytes);
-                    doneCount++;
-                    setProgress(12 + (doneCount / jobs.length) * 58, `Kompilerar spelkod (${doneCount}/${jobs.length})...`);
-                    dispatchNext();
                 };
-                w.onerror = (e) => { w.terminate(); reject(e); };
-                dispatchNext();
+                spawnAndDispatch();
             });
             await Promise.all(Array.from({ length: nWorkers }, runSlot));
         }
-        log('Alla 59 objekt kompilerade och verifierade!', 'ok');
+        log(t().compiledOk, 'ok');
 
-        // 3. Link + convert to PS4 FSELF eboot.bin
-        setProgress(72, 'Länkar PS4 eboot.bin (LLD + create-fself)...');
-        const linkRes = await runWorkerOnce({ type: 'link', id: 2, baseUrl, objects: compiled });
+        setProgress(72, t().linking);
+        const linkRes = await runWorkerOnce({ type: 'link', id: 2, baseUrl, memfsMod, objects: compiled });
         const expExe = (await (await fetch('/build/executable.tsv')).text()).trim().split(/\s+/);
         if (linkRes.sha !== expExe[1]) throw new Error(`eboot.bin SHA-256 mismatch: ${linkRes.sha} != ${expExe[1]}`);
-        log(`eboot.bin skapad och verifierad (${(linkRes.eboot.length / 1048576).toFixed(1)} MB).`, 'ok');
+        log(t().ebootOk((linkRes.eboot.length / 1048576).toFixed(1)), 'ok');
 
-        // 4. Upload GRADIUS_V.iso, kernel-image.bin, and eboot.bin to PS4
         await uploadBlob('/upload/iso', file, 'GRADIUS_V.iso', 76, 14);
-        log('GRADIUS_V.iso sparad på PS4 (/data/gradius-v/GRADIUS_V.iso).', 'ok');
+        log(t().isoSaved, 'ok');
         await uploadBlob('/upload/kernel-image.bin', new Blob([kernelImage]), 'kernel-image.bin', 90, 3);
         await uploadBlob('/upload/eboot.bin', new Blob([linkRes.eboot]), 'eboot.bin', 93, 7);
 
-        setProgress(100, 'KLART! Öppna Package Installer på PS4 och installera EutherPort-GradiusV-SLUS20712.pkg');
-        log('Gradius V PS4-paketet är byggt och verifierat i /data/pkg/EutherPort-GradiusV-SLUS20712.pkg!', 'ok');
+        setProgress(100, t().donePhase);
+        log(t().doneLog, 'ok');
     } catch (err) {
-        log('FEL: ' + (err && err.message || err), 'err');
-        phaseEl.textContent = 'Bygget avbröts — se loggen nedan.';
+        for (const w of activeWorkers) w.terminate();
+        activeWorkers.clear();
+        log(t().errPrefix + (err && err.message || err), 'err');
+        phaseEl.textContent = t().aborted;
         pickBtn.disabled = false;
+        building = false;
     }
 }
 

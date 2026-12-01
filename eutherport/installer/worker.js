@@ -87,7 +87,7 @@ async function ensureCompiler(msg) {
     if (!cachedHeaders) cachedHeaders = untar(await fetchGunzip(msg.baseUrl + '/build/headers.tar.gz'));
 }
 
-function makeApi(wasmMap) {
+function makeApi(wasmMap, stderrOut) {
     return new API({
         readBuffer: async name => {
             if (name === 'sysroot.tar') return new ArrayBuffer(0);
@@ -97,7 +97,7 @@ function makeApi(wasmMap) {
             if (wasmMap[name]) return wasmMap[name];
             throw new Error('Unexpected compileStreaming: ' + name);
         },
-        hostWrite: () => {},
+        hostWrite: s => { if (stderrOut) stderrOut.push(s); },
     });
 }
 
@@ -132,7 +132,8 @@ self.onmessage = async (ev) => {
 
         if (msg.type === 'compile') {
             await ensureCompiler(msg);
-            const api = makeApi({ memfs: cachedMemfsMod, clang: cachedClangMod });
+            const stderr = [];
+            const api = makeApi({ memfs: cachedMemfsMod, clang: cachedClangMod }, stderr);
             await api.ready;
             populateFiles(api.memfs, cachedHeaders);
             if (msg.extraFiles) populateFiles(api.memfs, msg.extraFiles);
@@ -158,9 +159,13 @@ self.onmessage = async (ev) => {
                     '-x', 'c++', 'gen/' + msg.unit, '-o', 'out.o'];
             }
             const clang = await api.getModule('clang');
-            await api.run(clang, 'clang', ...args);
+            try {
+                await api.run(clang, 'clang', ...args);
+            } catch (e) {
+                throw new Error('Compile failed for ' + msg.unit + ': ' + (stderr.join('').slice(-600) || String(e)));
+            }
             const obj = new Uint8Array(api.memfs.getFileContents('out.o'));
-            const sha = await sha256Hex(obj);
+            const sha = sha256Hex(obj);
             self.postMessage({ id: msg.id, ok: true, objName: msg.objName, bytes: obj, sha }, [obj.buffer]);
             return;
         }
@@ -177,13 +182,18 @@ self.onmessage = async (ev) => {
             const pipe = JSON.parse(new TextDecoder().decode(pipeBytes));
             const linkFiles = untar(linkTar);
             const lldMod = await WebAssembly.compile(lldBytes);
-            const api = makeApi({ memfs: cachedMemfsMod, lld: lldMod });
+            const stderr = [];
+            const api = makeApi({ memfs: cachedMemfsMod, lld: lldMod }, stderr);
             await api.ready;
             for (const [k, v] of Object.entries(linkFiles)) api.memfs.addFile(k, v);
             for (const [k, v] of Object.entries(msg.objects)) api.memfs.addFile(k, v);
 
             const lld = await api.getModule('lld');
-            await api.run(lld, 'wasm-ld', '-flavor', 'gnu', ...pipe.args, '-o', 'gradius_v.elf');
+            try {
+                await api.run(lld, 'wasm-ld', '-flavor', 'gnu', ...pipe.args, '-o', 'gradius_v.elf');
+            } catch (e) {
+                throw new Error('Link failed: ' + (stderr.join('').slice(-600) || String(e)));
+            }
             const elf = new Uint8Array(api.memfs.getFileContents('gradius_v.elf'));
 
             const fselfMod = await WebAssembly.compile(fselfBytes);
