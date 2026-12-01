@@ -127,7 +127,12 @@ def run():
         ("lookup_wrapper", 0x10a518, 0x10a528, {}, ()),
     ]:
         with (out / f"{name}.inc").open("w") as g:
-            startup.emit_block(elf, offset, base, start, end, g, calls=calls, exits=exits)
+            sc = {"copy_wrapper": "copy_syscall", "lookup_wrapper": "lookup_syscall"}.get(name, "runtime_syscall")
+            startup.emit_block(elf, offset, base, start, end, g, calls=calls, exits=exits, syscall=sc)
+
+    # Decode the 56-byte lookup leaf at its guest execution address.
+    with (out / "lookup_handler.inc").open("w") as g:
+        startup.emit_block(elf, offset + 0x3e82a0 - base, 0x80076000, 0x80076000, 0x80076038, g)
 
     # 2. EE dispatch pages (57 run_page_*.c files + dispatch.inc)
     dispatch.generate(elf, offset, base, out, startup.statement)

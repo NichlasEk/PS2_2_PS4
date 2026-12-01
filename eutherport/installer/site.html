@@ -351,8 +351,11 @@ async function handleFile(file) {
         if (doneCount > 0) log(t().cached(doneCount, jobs.length));
 
         let memfsMod = null;
-        // Cap at 4 parallel WASM Clang workers to keep Firefox tab memory well below 2 GB
-        const nWorkers = Math.max(1, Math.min(4, navigator.hardwareConcurrency || 4, queue.length || 1));
+        // Adapt parallel worker count to CPU cores + RAM (keeps memory safe on 4 GB laptops)
+        const cores = navigator.hardwareConcurrency || 4;
+        const memGb = navigator.deviceMemory || 8;
+        const maxByRam = memGb <= 4 ? 2 : (memGb <= 6 ? 3 : 4);
+        const nWorkers = Math.max(1, Math.min(maxByRam, Math.max(1, cores - 1), queue.length || 1));
         if (queue.length > 0) {
             setProgress(11, t().fetchingClang);
             log(t().fetchingLog);
