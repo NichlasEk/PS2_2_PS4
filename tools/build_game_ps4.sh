@@ -79,7 +79,22 @@ if [[ -f "$VU_PROFILE" ]]; then
     profile_args+=(--profile "$VU_PROFILE")
     for capture in "${@:2}"; do profile_args+=(--profile "$capture"); done
 fi
-for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin" "$PWD"/build/native/vu1_miss_*.vu1 "$PWD"/assets/ps4/vu1/*.vu1; do
+# Reconstruct all 8 VU1 microprograms cleanly from build/kernel-image.bin via eutherport/vu1-ranges.tsv
+mkdir -p "$out/gen/vu1_caps"
+python3 - "$PWD/build/kernel-image.bin" "$PWD/eutherport/vu1-ranges.tsv" "$out/gen/vu1_caps" <<'PYVU1'
+import pathlib, sys
+img = pathlib.Path(sys.argv[1]).read_bytes()
+out_dir = pathlib.Path(sys.argv[3])
+for line in pathlib.Path(sys.argv[2]).read_text().splitlines():
+    if not line.strip(): continue
+    h_hex, span_str = line.split("\t")
+    buf = bytearray()
+    for span in span_str.split(","):
+        off_s, len_s = span.split(":")
+        buf.extend(img[int(off_s, 16):int(off_s, 16) + int(len_s, 16)])
+    (out_dir / f"vu1_{h_hex}.vu1").write_bytes(bytes(buf).ljust(16384, b"\0"))
+PYVU1
+for rc_cap in "$out/gen/vu1_caps"/*.vu1 "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin" "$PWD"/build/native/vu1_miss_*.vu1; do
     if [[ -f "$rc_cap" ]]; then
         profile_args+=(--recomp-capture "$rc_cap")
     fi
