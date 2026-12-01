@@ -119,6 +119,10 @@ def generate(elf, offset, base, build, statement):
                         cmp = {6: '<=', 7: '>', 22: '<=', 23: '>'}.get(op, '<' if rt in (0, 2) else '>=')
                         cond = f'(int64_t)r[{rs}].low {cmp} 0'
                     delay = delay_slot(pc + 4)
+                    if (pc + 4) in (0x287c3c, 0x2885bc):
+                        delay = 'if (!gradius_cheat_inf_lives) { ' + delay + ' }'
+                    if pc == 0x2c725c:
+                        cond = f'gradius_cheat_invincible ? 1 : ({cond})'
                     lines.append(f'int taken = {cond};')
                     if op in (20, 21, 22, 23) or ((op == 1 or cop1_branch) and rt in (2, 3)):
                         delay = 'if (taken) { ' + delay + ' }'

@@ -11,6 +11,8 @@ extern unsigned sa, fcr_written;
 extern float f[32], acc;
 extern float vf[32][4], vacc[4], vq;
 extern unsigned device_touched;
+extern volatile unsigned gradius_cheat_invincible;
+extern volatile unsigned gradius_cheat_inf_lives;
 static inline uint64_t sx32(uint32_t x) { return (uint64_t)(int64_t)(int32_t)x; }
 #ifdef PS2RECOMP_KERNEL
 extern unsigned char *guest_ram_base;

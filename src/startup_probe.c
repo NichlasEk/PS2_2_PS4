@@ -51,6 +51,8 @@ extern void timer2_write(unsigned addr, unsigned value);
 extern unsigned long long deliver_timer2(void *regs);
 static unsigned timer_reads, timer_mode, active_block;
 unsigned device_touched;
+volatile unsigned gradius_cheat_invincible;
+volatile unsigned gradius_cheat_inf_lives;
 
 uint64_t read_guest_slow(uint32_t addr, unsigned width) {
     uint64_t value = 0;

@@ -1,4 +1,5 @@
 #include "ps4/gs_gnm_backend.h"
+#include "cheat_menu.h"
 #include "runtime/gs/ps2_gs_memory.h"
 
 #include <algorithm>
@@ -236,6 +237,8 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   BinScratch flushScratch_;
   std::vector<GpuPrim> presentPrims_;
   std::vector<std::array<uint32_t, 256>> presentCluts_;
+  std::vector<GpuPrim> overlayPrims_;
+  std::vector<std::array<uint32_t, 256>> emptyCluts_;
   BinScratch presentScratch_;
   struct ClutCacheEntry { uint64_t key; uint32_t idx; };
   ClutCacheEntry clutCache_[16]{};
@@ -1132,12 +1135,133 @@ public:
     }
   }
 
+  static void getGlyph5x7(char c, uint8_t out[7]) {
+    static const struct { char ch; uint8_t rows[7]; } kFont[] = {
+      {'A', {0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}},
+      {'B', {0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}},
+      {'C', {0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}},
+      {'D', {0x1C,0x12,0x11,0x11,0x11,0x12,0x1C}},
+      {'E', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}},
+      {'F', {0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}},
+      {'G', {0x0E,0x11,0x10,0x17,0x11,0x11,0x0F}},
+      {'H', {0x11,0x11,0x11,0x1F,0x11,0x11,0x11}},
+      {'I', {0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}},
+      {'L', {0x10,0x10,0x10,0x10,0x10,0x10,0x1F}},
+      {'M', {0x11,0x1B,0x15,0x15,0x11,0x11,0x11}},
+      {'N', {0x11,0x19,0x15,0x13,0x11,0x11,0x11}},
+      {'O', {0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}},
+      {'P', {0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}},
+      {'R', {0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}},
+      {'S', {0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}},
+      {'T', {0x1F,0x04,0x04,0x04,0x04,0x04,0x04}},
+      {'U', {0x11,0x11,0x11,0x11,0x11,0x11,0x0E}},
+      {'V', {0x11,0x11,0x11,0x11,0x11,0x0A,0x04}},
+      {'X', {0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}},
+      {'3', {0x0E,0x11,0x01,0x06,0x01,0x11,0x0E}},
+      {':', {0x00,0x04,0x04,0x00,0x04,0x04,0x00}},
+      {'/', {0x01,0x02,0x02,0x04,0x08,0x08,0x10}},
+      {'+', {0x00,0x04,0x04,0x1F,0x04,0x04,0x00}},
+      {'>', {0x10,0x08,0x04,0x02,0x04,0x08,0x10}},
+    };
+    memset(out, 0, 7);
+    if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
+    for (const auto &g : kFont) {
+      if (g.ch == c) { memcpy(out, g.rows, 7); return; }
+    }
+  }
+
+  static void buildCheatMenuOverlay(std::vector<GpuPrim> &out, uint32_t ox, uint32_t oy) {
+    out.clear();
+    const uint32_t sc0 = (ox & 0xFFFFu) | ((oy & 0xFFFFu) << 16);
+    const uint32_t sc1 = std::min(ox + 639u, 639u) | (std::min(oy + 447u, 447u) << 16);
+    auto pushRect = [&](float x, float y, float w, float h, uint32_t rgba, bool blend) {
+      GpuPrim &gp = out.emplace_back();
+      gp.fx0 = x + static_cast<float>(ox);
+      gp.fy0 = y + static_cast<float>(oy);
+      gp.fx1 = x + w + static_cast<float>(ox);
+      gp.fy1 = y + h + static_cast<float>(oy);
+      gp.rgba0 = rgba;
+      gp.rgba1 = rgba;
+      gp.rgba2 = rgba;
+      gp.fogAndFlags = (1u | (blend ? 8u : 0u)) << 24;
+      gp.clutAndPsm = (1u << 30);
+      gp.testReg = (1u << 19);
+      gp.alphaReg = 0x00000044u;
+      gp.sc0 = sc0;
+      gp.sc1 = sc1;
+      gp.fbmsk = 0u;
+    };
+    auto drawText = [&](float x, float y, float scale, uint32_t rgba, const char *s) {
+      float cx = x;
+      for (; *s; ++s, cx += 6.0f * scale) {
+        if (*s == ' ') continue;
+        uint8_t rows[7];
+        getGlyph5x7(*s, rows);
+        for (int r = 0; r < 7; ++r) {
+          uint8_t bits = rows[r];
+          if (!bits) continue;
+          int col = 0;
+          while (col < 5) {
+            if (!(bits & (1u << (4 - col)))) { ++col; continue; }
+            int start = col;
+            while (col < 5 && (bits & (1u << (4 - col)))) ++col;
+            pushRect(cx + start * scale, y + r * scale,
+                     (col - start) * scale, scale, rgba, false);
+          }
+        }
+      }
+    };
+
+    const float px = 148.0f, py = 132.0f, pw = 344.0f, ph = 180.0f;
+    const uint32_t colBg     = 0x80241008u; // dark navy, opaque (clean on static screens)
+    const uint32_t colBorder = 0x80FFE040u; // bright cyan
+    const uint32_t colHi     = 0x80703814u; // selection highlight
+    const uint32_t colTitle  = 0x8040E8FFu; // gold/yellow
+    const uint32_t colText   = 0x80FFFFFFu; // white
+    const uint32_t colDim    = 0x80C0C0C0u; // light gray
+    const uint32_t colOn     = 0x8060FF60u; // green
+    const uint32_t colOff    = 0x806060FFu; // red
+
+    // Panel background + 2px border + title divider
+    pushRect(px, py, pw, ph, colBg, false);
+    pushRect(px, py, pw, 2.0f, colBorder, false);
+    pushRect(px, py + ph - 2.0f, pw, 2.0f, colBorder, false);
+    pushRect(px, py, 2.0f, ph, colBorder, false);
+    pushRect(px + pw - 2.0f, py, 2.0f, ph, colBorder, false);
+    pushRect(px + 10.0f, py + 34.0f, pw - 20.0f, 1.0f, colBorder, false);
+
+    drawText(px + 76.0f, py + 12.0f, 2.0f, colTitle, "GRADIUS V CHEATS");
+
+    const int cur = g_cheatMenu.cursor.load(std::memory_order_relaxed);
+    const bool noHits = g_cheatMenu.noHits.load(std::memory_order_relaxed);
+    const bool infLives = g_cheatMenu.infLives.load(std::memory_order_relaxed);
+
+    const float rowY[3] = {py + 48.0f, py + 80.0f, py + 112.0f};
+    if (cur >= 0 && cur < 3)
+      pushRect(px + 10.0f, rowY[cur] - 5.0f, pw - 20.0f, 24.0f, colHi, false);
+
+    drawText(px + 20.0f, rowY[0], 2.0f, cur == 0 ? colTitle : colText,
+             cur == 0 ? "> NO HITS / GOD" : "  NO HITS / GOD");
+    drawText(px + 276.0f, rowY[0], 2.0f, noHits ? colOn : colOff, noHits ? "ON" : "OFF");
+
+    drawText(px + 20.0f, rowY[1], 2.0f, cur == 1 ? colTitle : colText,
+             cur == 1 ? "> INF LIVES" : "  INF LIVES");
+    drawText(px + 276.0f, rowY[1], 2.0f, infLives ? colOn : colOff, infLives ? "ON" : "OFF");
+
+    drawText(px + 20.0f, rowY[2], 2.0f, cur == 2 ? colTitle : colText,
+             cur == 2 ? "> CLOSE MENU" : "  CLOSE MENU");
+
+    drawText(px + 68.0f, py + 154.0f, 1.0f, colDim, "DPAD:MOVE  X:TOGGLE  O/L3+R3:CLOSE");
+  }
+
   PresentationFrame Present(const GSPresentationRequest &req) override {
     PresentationFrame out{};
     uint64_t myOrder = 0;
     uint32_t seq = 0;
     unsigned fbSlot = 0;
     uint8_t *scene = nullptr;
+    uint8_t *overlayScene = nullptr;
+    const bool cheatOpen = g_cheatMenu.open.load(std::memory_order_relaxed);
     uint32_t *dcb = nullptr;
     uint32_t *scanLut = nullptr;
     uint32_t sourceFbp = 0;
@@ -1153,6 +1277,8 @@ public:
       seq = ++flipSequence_;
       fbSlot = (seq - 1u) % kFbCount;
       scene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
+      if (cheatOpen)
+        overlayScene = sceneSlot_[(sceneCursor_++) % kSceneSlots];
       const unsigned dcbIdx = (dcbCursor_++) % kDcbSlots;
       dcb = dcbSlot_[dcbIdx];
       scanLut = ct32ScanoutLut_[dcbIdx];
@@ -1214,6 +1340,19 @@ public:
       blendAlp = alp;
     }
     if (!fbw) fbw = 10u;
+
+    if (cheatOpen && overlayScene) {
+      buildCheatMenuOverlay(overlayPrims_, originX, originY1);
+      if (binScene(overlayScene, overlayPrims_, emptyCluts_, presentScratch_)) {
+        emitRasterDispatch(pm4, overlayScene, fbp, fbw, GS_PSM_CT32, 0u);
+        pm4.computeBarrier();
+        // Restore scanout_ct32_cs shader state after overlay raster dispatch
+        pm4.setShRegCompute(0x20Cu, sPgm, 2);
+        pm4.setShRegCompute(0x212u, sRsrc, 2);
+        pm4.setShRegCompute1(0x215u, 0u);
+        pm4.setShRegCompute(0x207u, threads, 3);
+      }
+    }
 
     const uint64_t fbAddr =
         reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);

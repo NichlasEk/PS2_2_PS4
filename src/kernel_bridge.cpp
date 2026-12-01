@@ -1,3 +1,4 @@
+#include "cheat_menu.h"
 #include "ps2_runtime.h"
 #include "ps2_iop_transport.h"
 #include "ps2_runtime_macros.h"
@@ -766,26 +767,86 @@ static void capture_display(GS& gs) {
 static Texture2D window_tex{};
 static uint32_t window_tex_w = 0, window_tex_h = 0;
 static std::vector<uint8_t> window_rgba;
+GradiusCheatMenuState g_cheatMenu{};
+extern "C" volatile unsigned gradius_cheat_invincible;
+extern "C" volatile unsigned gradius_cheat_inf_lives;
+
 static void poll_pad_input() {
     uint16_t btns = 0xFFFFu;
     auto press = [&](unsigned bit, bool down) { if (down) btns &= static_cast<uint16_t>(~(1u << bit)); };
     const bool gp = IsGamepadAvailable(0);
     auto gbtn = [&](int b) { return gp && IsGamepadButtonDown(0, b); };
+    const bool l3 = IsKeyDown(KEY_LEFT_CONTROL) || gbtn(GAMEPAD_BUTTON_LEFT_THUMB);
+    const bool r3 = IsKeyDown(KEY_RIGHT_CONTROL) || gbtn(GAMEPAD_BUTTON_RIGHT_THUMB);
+    const bool d_up = IsKeyDown(KEY_UP) || IsKeyDown(KEY_W) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_UP);
+    const bool d_right = IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_RIGHT);
+    const bool d_down = IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_DOWN);
+    const bool d_left = IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_LEFT);
+    const bool b_circle = IsKeyDown(KEY_C) || IsKeyDown(KEY_L) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT);
+    const bool b_cross = IsKeyDown(KEY_X) || IsKeyDown(KEY_K) || IsKeyDown(KEY_SPACE) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_DOWN);
+
+    static bool prev_l3r3 = false, prev_up = false, prev_down = false;
+    static bool prev_toggle = false, prev_circle = false;
+    const bool l3r3 = l3 && r3;
+    const bool toggle_btn = b_cross || d_left || d_right;
+    bool menu_open = g_cheatMenu.open.load(std::memory_order_relaxed);
+    if (l3r3 && !prev_l3r3) {
+        menu_open = !menu_open;
+        g_cheatMenu.open.store(menu_open, std::memory_order_relaxed);
+        fprintf(stderr, "CHEAT MENU %s\n", menu_open ? "OPEN" : "CLOSED");
+    } else if (menu_open) {
+        int cur = g_cheatMenu.cursor.load(std::memory_order_relaxed);
+        if (d_up && !prev_up) cur = (cur + 2) % 3;
+        if (d_down && !prev_down) cur = (cur + 1) % 3;
+        g_cheatMenu.cursor.store(cur, std::memory_order_relaxed);
+        if (toggle_btn && !prev_toggle) {
+            if (cur == 0) {
+                const bool v = !g_cheatMenu.noHits.load(std::memory_order_relaxed);
+                g_cheatMenu.noHits.store(v, std::memory_order_relaxed);
+                gradius_cheat_invincible = v ? 1u : 0u;
+                fprintf(stderr, "CHEAT NO HITS: %s\n", v ? "ON" : "OFF");
+            } else if (cur == 1) {
+                const bool v = !g_cheatMenu.infLives.load(std::memory_order_relaxed);
+                g_cheatMenu.infLives.store(v, std::memory_order_relaxed);
+                gradius_cheat_inf_lives = v ? 1u : 0u;
+                fprintf(stderr, "CHEAT INF LIVES: %s\n", v ? "ON" : "OFF");
+            } else {
+                menu_open = false;
+                g_cheatMenu.open.store(false, std::memory_order_relaxed);
+                fprintf(stderr, "CHEAT MENU CLOSED\n");
+            }
+        } else if (b_circle && !prev_circle) {
+            menu_open = false;
+            g_cheatMenu.open.store(false, std::memory_order_relaxed);
+            fprintf(stderr, "CHEAT MENU CLOSED\n");
+        }
+    }
+    prev_l3r3 = l3r3;
+    prev_up = d_up;
+    prev_down = d_down;
+    prev_toggle = toggle_btn;
+    prev_circle = b_circle;
+
+    if (menu_open) {
+        gradius_pad_state.store(0x7f7f7f7fffffull, std::memory_order_release);
+        return;
+    }
+
     press(0, IsKeyDown(KEY_RIGHT_SHIFT) || IsKeyDown(KEY_TAB) || gbtn(GAMEPAD_BUTTON_MIDDLE_LEFT));   // Select
-    press(1, IsKeyDown(KEY_LEFT_CONTROL) || gbtn(GAMEPAD_BUTTON_LEFT_THUMB));                         // L3
-    press(2, IsKeyDown(KEY_RIGHT_CONTROL) || gbtn(GAMEPAD_BUTTON_RIGHT_THUMB));                       // R3
+    press(1, l3);                                                                                     // L3
+    press(2, r3);                                                                                     // R3
     press(3, IsKeyDown(KEY_ENTER) || gbtn(GAMEPAD_BUTTON_MIDDLE_RIGHT));                              // Start
-    press(4, IsKeyDown(KEY_UP) || IsKeyDown(KEY_W) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_UP));             // Up
-    press(5, IsKeyDown(KEY_RIGHT) || IsKeyDown(KEY_D) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_RIGHT));       // Right
-    press(6, IsKeyDown(KEY_DOWN) || IsKeyDown(KEY_S) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_DOWN));         // Down
-    press(7, IsKeyDown(KEY_LEFT) || IsKeyDown(KEY_A) || gbtn(GAMEPAD_BUTTON_LEFT_FACE_LEFT));         // Left
+    press(4, d_up);                                                                                   // Up
+    press(5, d_right);                                                                                // Right
+    press(6, d_down);                                                                                 // Down
+    press(7, d_left);                                                                                 // Left
     press(8, IsKeyDown(KEY_ONE) || gbtn(GAMEPAD_BUTTON_LEFT_TRIGGER_2));                              // L2
     press(9, IsKeyDown(KEY_THREE) || gbtn(GAMEPAD_BUTTON_RIGHT_TRIGGER_2));                           // R2
     press(10, IsKeyDown(KEY_Q) || gbtn(GAMEPAD_BUTTON_LEFT_TRIGGER_1));                               // L1
     press(11, IsKeyDown(KEY_E) || gbtn(GAMEPAD_BUTTON_RIGHT_TRIGGER_1));                              // R1
     press(12, IsKeyDown(KEY_V) || IsKeyDown(KEY_I) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_UP));            // Triangle
-    press(13, IsKeyDown(KEY_C) || IsKeyDown(KEY_L) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_RIGHT));         // Circle
-    press(14, IsKeyDown(KEY_X) || IsKeyDown(KEY_K) || IsKeyDown(KEY_SPACE) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_DOWN)); // Cross
+    press(13, b_circle);                                                                              // Circle
+    press(14, b_cross);                                                                               // Cross
     press(15, IsKeyDown(KEY_Z) || IsKeyDown(KEY_J) || gbtn(GAMEPAD_BUTTON_RIGHT_FACE_LEFT));          // Square
     auto to_axis = [](float v) -> uint8_t {
         const float c = std::max(-1.0f, std::min(1.0f, v));
@@ -860,6 +921,10 @@ static void pump_window(PS2Runtime& runtime) {
         } else if (!double_buffered && gs_activity != last_gs_activity &&
                    (now - last_fallback_latch) >= std::chrono::milliseconds(33)) {
             last_gs_activity = gs_activity;
+            last_fallback_latch = now;
+            new_frame = true;
+        } else if (g_cheatMenu.open.load(std::memory_order_relaxed) &&
+                   (now - last_fallback_latch) >= std::chrono::milliseconds(50)) {
             last_fallback_latch = now;
             new_frame = true;
         }
