@@ -200,6 +200,11 @@ s = s.replace(
     "    for (auto &pkt : m_queue) { if (pkt.data.capacity() > 0 && g_gifBufPool.size() < 16) { pkt.data.clear(); g_gifBufPool.push_back(std::move(pkt.data)); } }\n    m_queue.clear();",
     1
 )
+s = s.replace(
+    "    if (!m_processFn)\n        return;\n\n    std::stable_sort(",
+    "    if (!m_processFn || m_queue.empty())\n        return;\n\n    if (m_queue.size() > 1)\n    std::stable_sort(",
+    1,
+)
 assert "g_gifBufPool" in s
 Path(sys.argv[2]).write_text(s)
 PYGIF
@@ -254,42 +259,118 @@ fast = """            if (m_vu1Data && totalBytes > 0 && pos + totalBytes <= siz
                     }
                     else if (vn == 2u && vl == 0u) // V3-32
                     {
-                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        if (contig && vuAddr + writeVectorCount <= 1024u)
                         {
-                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
-                            std::memcpy(m_vu1Data + d * 16u, srcBase + i * 12u, 12u);
+                            uint8_t *dst = m_vu1Data + vuAddr * 16u;
+                            const uint8_t *src = srcBase;
+                            for (uint32_t i = 0; i < writeVectorCount; ++i, dst += 16u, src += 12u)
+                                std::memcpy(dst, src, 12u);
+                        }
+                        else if (contig)
+                        {
+                            for (uint32_t i = 0; i < writeVectorCount; ++i)
+                                std::memcpy(m_vu1Data + ((vuAddr + i) & 0x3FFu) * 16u, srcBase + i * 12u, 12u);
+                        }
+                        else
+                        {
+                            uint32_t d = vuAddr, cyc = 0;
+                            for (uint32_t i = 0; i < writeVectorCount; ++i)
+                            {
+                                std::memcpy(m_vu1Data + (d & 0x3FFu) * 16u, srcBase + i * 12u, 12u);
+                                ++d; if (++cyc == wl) { cyc = 0; d += cl - wl; }
+                            }
                         }
                         unpackedFast = true;
                     }
                     else if (vn == 1u && vl == 0u) // V2-32
                     {
-                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        if (contig && vuAddr + writeVectorCount <= 1024u)
                         {
-                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
-                            std::memcpy(m_vu1Data + d * 16u, srcBase + i * 8u, 8u);
+                            uint8_t *dst = m_vu1Data + vuAddr * 16u;
+                            const uint8_t *src = srcBase;
+                            for (uint32_t i = 0; i < writeVectorCount; ++i, dst += 16u, src += 8u)
+                                std::memcpy(dst, src, 8u);
+                        }
+                        else if (contig)
+                        {
+                            for (uint32_t i = 0; i < writeVectorCount; ++i)
+                                std::memcpy(m_vu1Data + ((vuAddr + i) & 0x3FFu) * 16u, srcBase + i * 8u, 8u);
+                        }
+                        else
+                        {
+                            uint32_t d = vuAddr, cyc = 0;
+                            for (uint32_t i = 0; i < writeVectorCount; ++i)
+                            {
+                                std::memcpy(m_vu1Data + (d & 0x3FFu) * 16u, srcBase + i * 8u, 8u);
+                                ++d; if (++cyc == wl) { cyc = 0; d += cl - wl; }
+                            }
                         }
                         unpackedFast = true;
                     }
                     else if (vn == 3u && vl == 1u) // V4-16 (SSE4.1)
                     {
-                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        if (contig && vuAddr + writeVectorCount <= 1024u)
                         {
-                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
-                            __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(srcBase + i * 8u));
-                            __m128i out = zeroExtend ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw);
-                            _mm_storeu_si128(reinterpret_cast<__m128i *>(m_vu1Data + d * 16u), out);
+                            uint8_t *dst = m_vu1Data + vuAddr * 16u;
+                            const uint8_t *src = srcBase;
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, dst += 16u, src += 8u)
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_cvtepu16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(src))));
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, dst += 16u, src += 8u)
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_cvtepi16_epi32(_mm_loadl_epi64(reinterpret_cast<const __m128i *>(src))));
+                            }
+                        }
+                        else
+                        {
+                            uint32_t d = vuAddr, cyc = 0;
+                            for (uint32_t i = 0; i < writeVectorCount; ++i)
+                            {
+                                __m128i raw = _mm_loadl_epi64(reinterpret_cast<const __m128i *>(srcBase + i * 8u));
+                                __m128i out = zeroExtend ? _mm_cvtepu16_epi32(raw) : _mm_cvtepi16_epi32(raw);
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(m_vu1Data + (d & 0x3FFu) * 16u), out);
+                                ++d; if (!contig && ++cyc == wl) { cyc = 0; d += cl - wl; }
+                            }
                         }
                         unpackedFast = true;
                     }
                     else if (vn == 3u && vl == 2u) // V4-8 (SSE4.1)
                     {
-                        for (uint32_t i = 0; i < writeVectorCount; ++i)
+                        if (contig && vuAddr + writeVectorCount <= 1024u)
                         {
-                            const uint32_t d = (contig ? (vuAddr + i) : (vuAddr + (i / wl) * cl + (i % wl))) & 0x3FFu;
-                            uint32_t w4; std::memcpy(&w4, srcBase + i * 4u, 4u);
-                            __m128i raw = _mm_cvtsi32_si128(static_cast<int>(w4));
-                            __m128i out = zeroExtend ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw);
-                            _mm_storeu_si128(reinterpret_cast<__m128i *>(m_vu1Data + d * 16u), out);
+                            uint8_t *dst = m_vu1Data + vuAddr * 16u;
+                            const uint8_t *src = srcBase;
+                            if (zeroExtend)
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, dst += 16u, src += 4u)
+                                {
+                                    uint32_t w4; std::memcpy(&w4, src, 4u);
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_cvtepu8_epi32(_mm_cvtsi32_si128(static_cast<int>(w4))));
+                                }
+                            }
+                            else
+                            {
+                                for (uint32_t i = 0; i < writeVectorCount; ++i, dst += 16u, src += 4u)
+                                {
+                                    uint32_t w4; std::memcpy(&w4, src, 4u);
+                                    _mm_storeu_si128(reinterpret_cast<__m128i *>(dst), _mm_cvtepi8_epi32(_mm_cvtsi32_si128(static_cast<int>(w4))));
+                                }
+                            }
+                        }
+                        else
+                        {
+                            uint32_t d = vuAddr, cyc = 0;
+                            for (uint32_t i = 0; i < writeVectorCount; ++i)
+                            {
+                                uint32_t w4; std::memcpy(&w4, srcBase + i * 4u, 4u);
+                                __m128i raw = _mm_cvtsi32_si128(static_cast<int>(w4));
+                                __m128i out = zeroExtend ? _mm_cvtepu8_epi32(raw) : _mm_cvtepi8_epi32(raw);
+                                _mm_storeu_si128(reinterpret_cast<__m128i *>(m_vu1Data + (d & 0x3FFu) * 16u), out);
+                                ++d; if (!contig && ++cyc == wl) { cyc = 0; d += cl - wl; }
+                            }
                         }
                         unpackedFast = true;
                     }

@@ -200,13 +200,21 @@ void InitAudioDevice(void) {
   sceUserServiceInitialize(nullptr);
   int32_t userId = -1;
   if (sceUserServiceGetInitialUser(&userId) < 0)
-    userId = 0x10000000;
+    userId = ORBIS_USER_SERVICE_USER_ID_SYSTEM;
   sceAudioOutInit();
   g_audioPort = sceAudioOutOpen(userId, ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0,
                                 kAudioGrain, 48000u,
                                 ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+  if (g_audioPort < 0 && userId != ORBIS_USER_SERVICE_USER_ID_SYSTEM) {
+    g_audioPort = sceAudioOutOpen(ORBIS_USER_SERVICE_USER_ID_SYSTEM,
+                                  ORBIS_AUDIO_OUT_PORT_TYPE_MAIN, 0,
+                                  kAudioGrain, 48000u,
+                                  ORBIS_AUDIO_OUT_PARAM_FORMAT_S16_STEREO);
+  }
+  std::fprintf(stderr, "PS4 AudioOut init userId=0x%x port=%d\n",
+               static_cast<unsigned>(userId), g_audioPort);
   if (g_audioPort >= 0) {
-    int32_t vols[2] = {0x8000, 0x8000};
+    int32_t vols[8] = {0x8000, 0x8000, 0x8000, 0x8000, 0x8000, 0x8000, 0x8000, 0x8000};
     sceAudioOutSetVolume(g_audioPort, 0x3, vols);
     g_audioDeviceReady = true;
   }

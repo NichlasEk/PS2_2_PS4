@@ -820,6 +820,7 @@ static void pump_window(PS2Runtime& runtime) {
     static uint64_t last_dispfb = 0;
     static uint64_t last_gs_activity = 0;
     static uint64_t last_present_vblank = 0;
+    static auto last_dispfb_change = std::chrono::steady_clock::now() - std::chrono::seconds(1);
     static auto last_fallback_latch = std::chrono::steady_clock::now();
     static auto fps_window_start = std::chrono::steady_clock::now();
     static unsigned fps_frames = 0;
@@ -844,14 +845,23 @@ static void pump_window(PS2Runtime& runtime) {
                                      runtime.gs().nativePackedGIFPacketCount();
 #endif
         const uint64_t vblank = gsr.vsyncTick.load(std::memory_order_acquire);
-        // A game can redraw the same display buffer on consecutive fields.
-        if (dispfb != last_dispfb || (gs_activity != last_gs_activity && vblank != last_present_vblank)) {
+        // When double-buffered (DISPFB flips regularly), present strictly on DISPFB flip
+        // so slow frames never present mid-frame before the bottom HUD is drawn.
+        // Fall back to vblank/timer latch only on single-buffered screens (>= 200ms without flip).
+        const bool double_buffered = (now - last_dispfb_change) < std::chrono::milliseconds(200);
+        if (dispfb != last_dispfb) {
+            last_dispfb_change = now;
             last_present_vblank = vblank;
             last_dispfb = dispfb;
             last_gs_activity = gs_activity;
             last_fallback_latch = now;
             new_frame = true;
-        } else if (gs_activity != last_gs_activity &&
+        } else if (!double_buffered && gs_activity != last_gs_activity && vblank != last_present_vblank) {
+            last_present_vblank = vblank;
+            last_gs_activity = gs_activity;
+            last_fallback_latch = now;
+            new_frame = true;
+        } else if (!double_buffered && gs_activity != last_gs_activity &&
                    (now - last_fallback_latch) >= std::chrono::milliseconds(33)) {
             last_gs_activity = gs_activity;
             last_fallback_latch = now;
