@@ -96,17 +96,17 @@ struct Pm4Builder {
   }
 
   void computeBarrier() {
-    // IT_EVENT_WRITE: CS_PARTIAL_FLUSH (7)
+    // IT_EVENT_WRITE: CS_PARTIAL_FLUSH (EventType=7 | EventIndex::CsVsPsPartialFlush=4 << 8)
     emit(0xC0004600u);
-    emit(0x00000007u);
-    // IT_ACQUIRE_MEM: flush + invalidate L1/L2 texture/buffer caches
+    emit(0x00000407u);
+    // IT_ACQUIRE_MEM: writeback + invalidate L1/L2 caches (TC_WB | TCL1 | TC)
     emit(0xC0055800u);
-    emit(0x00C00000u);
+    emit(0x00C40000u);
     emit(0xFFFFFFFFu);
+    emit(0x000000FFu);
     emit(0u);
     emit(0u);
-    emit(0u);
-    emit(0u);
+    emit(10u);
   }
 
   void prepareFlip() {
@@ -1230,6 +1230,7 @@ public:
     makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(scanLut), 2064u * 4u);
     pm4.setShRegCompute(0x240u, sUser, 16);
     pm4.dispatchDirect(120u, 90u, 1u);
+    pm4.computeBarrier();
     pm4.prepareFlip();
 
     void *dcbAddrs[1] = {dcb};
@@ -1316,6 +1317,7 @@ public:
     makeBufferVSharp(sUser + 12, reinterpret_cast<uint64_t>(scanLut), 2064u * 4u);
     pm4.setShRegCompute(0x240u, sUser, 16);
     pm4.dispatchDirect(120u, 90u, 1u);
+    pm4.computeBarrier();
     pm4.prepareFlip();
 
     void *dcbAddrs[1] = {dcb};

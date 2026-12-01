@@ -79,7 +79,7 @@ if [[ -f "$VU_PROFILE" ]]; then
     profile_args+=(--profile "$VU_PROFILE")
     for capture in "${@:2}"; do profile_args+=(--profile "$capture"); done
 fi
-for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin" "$PWD"/build/native/vu1_miss_*.vu1; do
+for rc_cap in "$PWD/build/vu-ps4/native/app0/stage.bin" "$PWD/build/astra-perf/weapon-array.bin" "$PWD"/build/native/vu1_miss_*.vu1 "$PWD"/assets/ps4/vu1/*.vu1; do
     if [[ -f "$rc_cap" ]]; then
         profile_args+=(--recomp-capture "$rc_cap")
     fi
