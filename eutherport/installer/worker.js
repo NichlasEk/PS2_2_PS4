@@ -74,26 +74,22 @@ function sha256Hex(bytes) {
     return [h0,h1,h2,h3,h4,h5,h6,h7].map(x => x.toString(16).padStart(8,'0')).join('');
 }
 
-let cachedMemfs = null;
+let cachedMemfsMod = null;
 let cachedClangMod = null;
 let cachedHeaders = null;
 
-async function ensureCompiler(baseUrl) {
-    if (!cachedMemfs) cachedMemfs = await fetchGunzip(baseUrl + '/build/memfs.gz');
-    if (!cachedClangMod) {
-        const wasm = await fetchGunzip(baseUrl + '/build/clang.gz');
-        cachedClangMod = await WebAssembly.compile(wasm);
-    }
-    if (!cachedHeaders) {
-        const tarBytes = await fetchGunzip(baseUrl + '/build/headers.tar.gz');
-        cachedHeaders = untar(tarBytes);
-    }
+async function ensureCompiler(msg) {
+    if (msg.memfsMod) cachedMemfsMod = msg.memfsMod;
+    if (msg.clangMod) cachedClangMod = msg.clangMod;
+    if (msg.headers) cachedHeaders = msg.headers;
+    if (!cachedMemfsMod) cachedMemfsMod = await WebAssembly.compile(await fetchGunzip(msg.baseUrl + '/build/memfs.gz'));
+    if (!cachedClangMod) cachedClangMod = await WebAssembly.compile(await fetchGunzip(msg.baseUrl + '/build/clang.gz'));
+    if (!cachedHeaders) cachedHeaders = untar(await fetchGunzip(msg.baseUrl + '/build/headers.tar.gz'));
 }
 
-function makeApi(baseUrl, wasmMap) {
+function makeApi(wasmMap) {
     return new API({
         readBuffer: async name => {
-            if (name === 'memfs') return cachedMemfs.buffer.slice(0);
             if (name === 'sysroot.tar') return new ArrayBuffer(0);
             throw new Error('Unexpected readBuffer: ' + name);
         },
@@ -135,8 +131,8 @@ self.onmessage = async (ev) => {
         }
 
         if (msg.type === 'compile') {
-            await ensureCompiler(msg.baseUrl);
-            const api = makeApi(msg.baseUrl, { clang: cachedClangMod });
+            await ensureCompiler(msg);
+            const api = makeApi({ memfs: cachedMemfsMod, clang: cachedClangMod });
             await api.ready;
             populateFiles(api.memfs, cachedHeaders);
             if (msg.extraFiles) populateFiles(api.memfs, msg.extraFiles);
@@ -170,7 +166,8 @@ self.onmessage = async (ev) => {
         }
 
         if (msg.type === 'link') {
-            if (!cachedMemfs) cachedMemfs = await fetchGunzip(msg.baseUrl + '/build/memfs.gz');
+            if (msg.memfsMod) cachedMemfsMod = msg.memfsMod;
+            if (!cachedMemfsMod) cachedMemfsMod = await WebAssembly.compile(await fetchGunzip(msg.baseUrl + '/build/memfs.gz'));
             const [lldBytes, linkTar, fselfBytes, pipeBytes] = await Promise.all([
                 fetchGunzip(msg.baseUrl + '/build/lld.gz'),
                 fetchGunzip(msg.baseUrl + '/build/link.tar.gz'),
@@ -180,7 +177,7 @@ self.onmessage = async (ev) => {
             const pipe = JSON.parse(new TextDecoder().decode(pipeBytes));
             const linkFiles = untar(linkTar);
             const lldMod = await WebAssembly.compile(lldBytes);
-            const api = makeApi(msg.baseUrl, { lld: lldMod });
+            const api = makeApi({ memfs: cachedMemfsMod, lld: lldMod });
             await api.ready;
             for (const [k, v] of Object.entries(linkFiles)) api.memfs.addFile(k, v);
             for (const [k, v] of Object.entries(msg.objects)) api.memfs.addFile(k, v);

@@ -256,14 +256,38 @@ async function handleFile(file) {
 
         const nWorkers = Math.max(2, Math.min(8, navigator.hardwareConcurrency || 4, pending.length || 1));
         if (pending.length > 0) {
+            setProgress(11, 'Laddar WASM Clang-kompilator (en gång)...');
+            log('Hämtar clang.gz, memfs.gz och headers.tar.gz från PS4...');
+            const fetchGz = async (u) => new Uint8Array(await new Response((await fetch(u)).body.pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
+            const memfsBytes = await fetchGz('/build/memfs.gz');
+            const clangBytes = await fetchGz('/build/clang.gz');
+            const hdrTarBytes = await fetchGz('/build/headers.tar.gz');
+            const memfsMod = await WebAssembly.compile(memfsBytes);
+            const clangMod = await WebAssembly.compile(clangBytes);
+            // Parse headers.tar once on main thread
+            const headers = {};
+            const dec = new TextDecoder();
+            for (let off = 0; off + 512 <= hdrTarBytes.length; ) {
+                const hdr = hdrTarBytes.subarray(off, off + 512);
+                if (hdr.every(b => b === 0)) break;
+                const name = dec.decode(hdr.subarray(0, 100)).replace(/\0.*$/, '');
+                const sz = parseInt(dec.decode(hdr.subarray(124, 136)).replace(/\0.*$/, '').trim() || '0', 8);
+                const ty = hdr[156];
+                off += 512;
+                if (ty === 0 || ty === 48) headers[name] = hdrTarBytes.slice(off, off + sz);
+                off += Math.ceil(sz / 512) * 512;
+            }
             log(`Kompilerar ${pending.length} objekt i ${nWorkers} parallella Web Workers...`);
             let nextIdx = 0;
             const runSlot = () => new Promise((resolve, reject) => {
                 const w = new Worker('/build/worker.js');
+                let sentInit = false;
                 const dispatchNext = () => {
                     if (nextIdx >= pending.length) { w.terminate(); resolve(); return; }
                     const j = pending[nextIdx++];
-                    w.postMessage({ type: 'compile', id: nextIdx, baseUrl, ...j });
+                    const payload = { type: 'compile', id: nextIdx, baseUrl, ...j };
+                    if (!sentInit) { payload.memfsMod = memfsMod; payload.clangMod = clangMod; payload.headers = headers; sentInit = true; }
+                    w.postMessage(payload);
                 };
                 w.onmessage = async (ev) => {
                     if (!ev.data.ok) { w.terminate(); reject(new Error(ev.data.error)); return; }
