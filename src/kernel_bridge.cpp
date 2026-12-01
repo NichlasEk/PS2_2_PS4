@@ -957,7 +957,7 @@ static void run_block(uint8_t *, R5900Context *ctx, PS2Runtime *runtime) {
     const auto pc = ctx->pc;
     unsigned syscall_pc = 0, unknown = 0, executed = 0;
     if (pc == 0x101a60) worker_ran = runtime->eeScheduler().currentThreadId() == 2;
-    const unsigned max_blocks = windowed_mode() ? 16384u :
+    const unsigned max_blocks = windowed_mode() ? 4096u :
         std::min(256u, blocks_executed < block_limit() ? block_limit() - blocks_executed : 1u);
     ctx->pc = execute_guest_block(pc, ctx->r, ctx->f, &ctx->f_acc, &ctx->fcr31, &ctx->hi, &ctx->lo, &ctx->hi1, &ctx->lo1, &ctx->sa, ctx->vu0_vf, &ctx->vu0_acc, &ctx->vu0_q, max_blocks, &executed, &syscall_pc, &unknown);
     const unsigned prev_blocks = blocks_executed;
@@ -1134,10 +1134,6 @@ extern "C" unsigned long long deliver_timer2(void *regs) {
         std::atomic<bool> done{false};
         std::thread game_thread([&]() {
 #ifdef __ORBIS__
-            {
-                using SetAffFn = int32_t (*)(OrbisPthread, uint64_t);
-                reinterpret_cast<SetAffFn>(scePthreadSetaffinity)(scePthreadSelf(), 1ull << 1u);
-            }
             bool serial_override = false;
             if (FILE *flag = std::fopen("/data/gradius-v-serial-graphics", "rb")) {
                 std::fclose(flag);

@@ -10,12 +10,6 @@
 #include <thread>
 #ifdef __ORBIS__
 #include <orbis/libkernel.h>
-static inline void pinCurrentThreadToCore(unsigned core) {
-    using SetAffFn = int32_t (*)(OrbisPthread, uint64_t);
-    reinterpret_cast<SetAffFn>(scePthreadSetaffinity)(scePthreadSelf(), 1ull << core);
-}
-#else
-static inline void pinCurrentThreadToCore(unsigned) {}
 #endif
 
 namespace GradiusGraphics {
@@ -67,7 +61,6 @@ class GsQueue {
     uint32_t stagingPackets = 0;
 
     void run() {
-        pinCurrentThreadToCore(3u);
         consumingGs = true;
         for (;;) {
             unsigned idx = 0;
@@ -200,7 +193,6 @@ class Queue {
     std::thread worker;
 
     void run() {
-        pinCurrentThreadToCore(2u);
         consuming = true;
         for (;;) {
             Job job;
