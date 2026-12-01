@@ -36,17 +36,11 @@ extern "C" unsigned char *allocate_guest_memory() {
     auto& mem = kernel().memory();
     return mem.initialize() && kernel().syncCoreSubsystems() ? mem.getRDRAM() : nullptr;
 }
-extern "C" float guest_fadd(float a, float b) { return FPU_ADD_S(a, b); }
-extern "C" float guest_fsub(float a, float b) { return FPU_SUB_S(a, b); }
-extern "C" float guest_fmul(float a, float b) { return FPU_MUL_S(a, b); }
-extern "C" float guest_fdiv(float a, float b) { return FPU_DIV_S(a, b); }
-extern "C" float guest_fsqrt(float a) { return FPU_SQRT_S(a); }
-extern "C" int32_t guest_cvt_word(float value) {
-    if (value >= 2147483648.0f) return INT32_MAX;
-    if (value <= -2147483648.0f) return INT32_MIN;
-    if (!std::isfinite(value)) return std::signbit(value) ? INT32_MIN : INT32_MAX;
-    return static_cast<int32_t>(value);
-}
+extern "C" float guest_fadd_slow(float a, float b) { return FPU_ADD_S(a, b); }
+extern "C" float guest_fsub_slow(float a, float b) { return FPU_SUB_S(a, b); }
+extern "C" float guest_fmul_slow(float a, float b) { return FPU_MUL_S(a, b); }
+extern "C" float guest_fdiv_slow(float a, float b) { return FPU_DIV_S(a, b); }
+extern "C" float guest_fsqrt_slow(float a) { return FPU_SQRT_S(a); }
 static R5900Context& guest_context() {
     auto *ctx = kernel().eeScheduler().currentContext();
     return ctx ? *ctx : kernel().cpu();

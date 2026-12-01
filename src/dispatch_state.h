@@ -9,6 +9,7 @@ extern uint64_t hi[2], lo[2];
 extern unsigned sa, fcr_written;
 extern float f[32], acc;
 extern float vf[32][4], vacc[4], vq;
+extern unsigned device_touched;
 static inline uint64_t sx32(uint32_t x) { return (uint64_t)(int64_t)(int32_t)x; }
 #ifdef PS2RECOMP_KERNEL
 extern unsigned char *guest_ram_base;
@@ -52,12 +53,46 @@ uint64_t read_guest(uint32_t addr, unsigned width);
 void write_guest(uint32_t addr, unsigned width, uint64_t value);
 void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high);
 #endif
-float guest_fadd(float a, float b);
-float guest_fsub(float a, float b);
-float guest_fmul(float a, float b);
-float guest_fdiv(float a, float b);
-float guest_fsqrt(float a);
-int32_t guest_cvt_word(float value);
+float guest_fadd_slow(float a, float b);
+float guest_fsub_slow(float a, float b);
+float guest_fmul_slow(float a, float b);
+float guest_fdiv_slow(float a, float b);
+float guest_fsqrt_slow(float a);
+static inline int ps2_fnormal_c(float x) {
+    uint32_t b;
+    memcpy(&b, &x, 4);
+    uint32_t e = b & 0x7F800000u;
+    return e != 0x7F800000u && (e != 0u || (b & 0x7FFFFFu) == 0u);
+}
+static inline float guest_fadd(float a, float b) {
+    float res = a + b;
+    return __builtin_expect(ps2_fnormal_c(res), 1) ? res : guest_fadd_slow(a, b);
+}
+static inline float guest_fsub(float a, float b) {
+    float res = a - b;
+    return __builtin_expect(ps2_fnormal_c(res), 1) ? res : guest_fsub_slow(a, b);
+}
+static inline float guest_fmul(float a, float b) {
+    float res = a * b;
+    return __builtin_expect(ps2_fnormal_c(res), 1) ? res : guest_fmul_slow(a, b);
+}
+static inline float guest_fdiv(float a, float b) {
+    float res = a / b;
+    return __builtin_expect(ps2_fnormal_c(a) && ps2_fnormal_c(b) && ps2_fnormal_c(res), 1) ? res : guest_fdiv_slow(a, b);
+}
+static inline float guest_fsqrt(float a) {
+    float res = __builtin_sqrtf(a);
+    return __builtin_expect(ps2_fnormal_c(a) && ps2_fnormal_c(res), 1) ? res : guest_fsqrt_slow(a);
+}
+static inline int32_t guest_cvt_word(float value) {
+    if (__builtin_expect(value > -2147483648.0f && value < 2147483648.0f, 1))
+        return (int32_t)value;
+    if (value >= 2147483648.0f) return INT32_MAX;
+    if (value <= -2147483648.0f) return INT32_MIN;
+    uint32_t b;
+    memcpy(&b, &value, 4);
+    return (b >> 31) ? INT32_MIN : INT32_MAX;
+}
 unsigned read_fbrst(void);
 void write_fbrst(unsigned value);
 unsigned read_vclip(void);

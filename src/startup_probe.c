@@ -49,7 +49,8 @@ extern void guest_set_eie(int enabled);
 extern unsigned timer2_read(unsigned addr);
 extern void timer2_write(unsigned addr, unsigned value);
 extern unsigned long long deliver_timer2(void *regs);
-static unsigned timer_reads, timer_mode, active_block, device_touched;
+static unsigned timer_reads, timer_mode, active_block;
+unsigned device_touched;
 
 uint64_t read_guest_slow(uint32_t addr, unsigned width) {
     uint64_t value = 0;
@@ -240,18 +241,20 @@ static unsigned create_thread(void) {
 static unsigned worker_init(void) {
 #include "worker_init.inc"
 }
-static unsigned translated_block(unsigned pc, unsigned *syscall_pc, unsigned *unknown_pc) {
+static unsigned translated_block(unsigned pc, unsigned *rem, unsigned *syscall_pc, unsigned *unknown_pc) {
 #ifdef __ORBIS__
     if (pc == 0x3cf430 && r[31].low == 0x3ce810) {
         extern int play_native_guest_movie(void);
-        if (play_native_guest_movie()) return (unsigned)r[31].low;
+        if (play_native_guest_movie()) { --(*rem); return (unsigned)r[31].low; }
     }
 #endif
-    if (pc == 0x1196a4 && r[4].low <= RAM_SIZE && r[6].low <= RAM_SIZE - r[4].low)
+    if (pc == 0x1196a4 && r[4].low <= RAM_SIZE && r[6].low <= RAM_SIZE - r[4].low) {
+        --(*rem);
         return guest_memset();
+    }
     switch (pc >> 14) {
 #include "dispatch.inc"
-    default: *unknown_pc = pc; return pc;
+    default: *unknown_pc = pc; --(*rem); return pc;
     }
 }
 
@@ -311,7 +314,8 @@ unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, u
                 continue;
             }
         }
-        next = translated_block(next, syscall_pc, unknown_pc);
+        unsigned rem = max_blocks - count;
+        next = translated_block(next, &rem, syscall_pc, unknown_pc);
         // The movie normally services SPU2 after drawing. While libmpeg is asking
         // for more input, a full PCM ring must also service the guest audio consumer.
         if (next == 0x3d00d4 && active_block == 0x3d0050) {
@@ -321,7 +325,7 @@ unsigned execute_guest_block(unsigned pc, void *regs, float *fpr, float *facc, u
         }
         if (next == 0x3cf8f4) present_movie_frame((unsigned)r[29].low);
         r[0] = (Reg){0, 0};
-        ++count;
+        count = max_blocks - rem;
         if (*syscall_pc || *unknown_pc || !next || next == 0x101a60 || device_touched) break;
     }
     vf[0][0] = 0.0f; vf[0][1] = 0.0f; vf[0][2] = 0.0f; vf[0][3] = 1.0f;

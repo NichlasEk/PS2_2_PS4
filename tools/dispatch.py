@@ -138,18 +138,89 @@ def generate(elf, offset, base, build, statement):
         if not path.exists() or path.read_text() != data:
             path.write_text(data)
 
+    special_pcs = {
+        0x101a60, 0x11957c, 0x1195d4, 0x119680, 0x1196a4,
+        0x3cf430, 0x3cf8f4, 0x3d0050, 0x3d00d4,
+    }
+    import re
+    re_direct = re.compile(r'^return 0x([0-9a-f]+)u;$')
+    re_branch = re.compile(r'^return taken \? 0x([0-9a-f]+)u : 0x([0-9a-f]+)u;$')
+
     groups = {}
     for pc, lines in sorted(blocks.items()):
-        groups.setdefault(pc >> 14, []).extend([f'case 0x{pc:x}: {{', *lines, '}'])
+        groups.setdefault(pc >> 14, []).append((pc, lines))
     output = build / 'dispatch'
     output.mkdir(exist_ok=True)
     dispatch = []
-    for page, lines in groups.items():
+    for page, items in groups.items():
+        page_set = {pc for pc, _ in items}
+        page_special = [sp for sp in sorted(special_pcs) if (sp >> 14) == page]
+        ind_special_chk = ''.join(f' || target == 0x{sp:x}u' for sp in page_special)
+        body = []
+        for pc, lines in items:
+            no_chain = pc in special_pcs
+            rewritten = []
+            for line in lines:
+                m_b = re_branch.match(line)
+                m_d = re_direct.match(line)
+                if m_b:
+                    t_pc = int(m_b.group(1), 16)
+                    f_pc = int(m_b.group(2), 16)
+                    can_t = (not no_chain) and (t_pc in page_set) and (t_pc not in special_pcs)
+                    can_f = (not no_chain) and (f_pc in page_set) and (f_pc not in special_pcs)
+                    if can_t and can_f:
+                        rewritten.append(
+                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                            f'if (taken) goto L_{t_pc:x}; else goto L_{f_pc:x};'
+                        )
+                    elif can_t:
+                        rewritten.append(
+                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched || !taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                            f'goto L_{t_pc:x};'
+                        )
+                    elif can_f:
+                        rewritten.append(
+                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched || taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                            f'goto L_{f_pc:x};'
+                        )
+                    else:
+                        rewritten.append(f'*rem = budget - 1; {line}')
+                elif m_d:
+                    t_pc = int(m_d.group(1), 16)
+                    if (not no_chain) and (t_pc in page_set) and (t_pc not in special_pcs):
+                        rewritten.append(
+                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched) {{ *rem = budget; return 0x{t_pc:x}u; }} '
+                            f'goto L_{t_pc:x};'
+                        )
+                    else:
+                        rewritten.append(f'*rem = budget - 1; {line}')
+                elif line == 'return target;':
+                    if not no_chain:
+                        rewritten.append(
+                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched || (target >> 14) != {page}u{ind_special_chk}) '
+                            f'{{ *rem = budget; return target; }} pc = target; goto dispatch;'
+                        )
+                    else:
+                        rewritten.append('*rem = budget - 1; return target;')
+                elif 'return ' in line:
+                    rewritten.append(line.replace('return ', '*rem = budget - 1; return ', 1))
+                else:
+                    rewritten.append(line)
+            body.extend([f'case 0x{pc:x}: L_{pc:x}: {{', *rewritten, '}'])
         name = f'run_page_{page:x}'
-        signature = f'unsigned {name}(unsigned pc, unsigned *syscall_pc, unsigned *unknown_pc)'
-        write(output / f'{name}.c', '\n'.join(['#include "dispatch_state.h"', signature + ' {',
-              'switch (pc) {', *lines, 'default: *unknown_pc = pc; return pc;', '}', '}', '']))
-        dispatch.append(f'case {page}: {{ extern {signature}; return {name}(pc, syscall_pc, unknown_pc); }}')
+        signature = f'unsigned {name}(unsigned pc, unsigned *rem, unsigned *syscall_pc, unsigned *unknown_pc)'
+        write(output / f'{name}.c', '\n'.join([
+            '#include "dispatch_state.h"',
+            signature + ' {',
+            'unsigned budget = *rem;',
+            'dispatch: switch (pc) {',
+            *body,
+            'default: *unknown_pc = pc; *rem = budget - 1; return pc;',
+            '}',
+            '}',
+            '',
+        ]))
+        dispatch.append(f'case {page}: {{ extern {signature}; return {name}(pc, rem, syscall_pc, unknown_pc); }}')
     write(build/'dispatch.inc', '\n'.join(dispatch) + '\n')
     write(build/'dispatch_addresses.inc', ''.join(f'0x{pc:x},\n' for pc in sorted(blocks)))
     write(build/'dispatch_sources.cmake', 'set(gradius_pages\n' +
