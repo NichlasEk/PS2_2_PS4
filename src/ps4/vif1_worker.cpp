@@ -21,6 +21,7 @@ thread_local bool emittedGif = false;
 std::atomic<uint64_t> gifBatches{0};
 std::atomic<uint64_t> vifBusyUs{0};
 std::atomic<uint64_t> gsBusyUs{0};
+std::atomic<uint64_t> eeWaitUs{0};
 GsPacketFn g_packetHandler;
 
 static inline uint64_t nowUs() {
@@ -162,6 +163,9 @@ public:
         }
         ready.notify_one();
     }
+    bool hasPendingWork() const {
+        return stagingPackets != 0 || retired.load(std::memory_order_acquire) != submitted;
+    }
     void drain() {
         flushStaging();
         std::unique_lock lock(mutex);
@@ -286,9 +290,10 @@ void noteGifPacket(bool nativePacked) {
     else if (nativePacked) gifBatches.fetch_add(1, std::memory_order_release);
 }
 uint64_t completedGifBatches() { return gifBatches.load(std::memory_order_acquire); }
-void takePerfUs(uint64_t &vifUs, uint64_t &gsUs) {
+void takePerfUs(uint64_t &vifUs, uint64_t &gsUs, uint64_t &waitUs) {
     vifUs = vifBusyUs.exchange(0, std::memory_order_relaxed);
     gsUs = gsBusyUs.exchange(0, std::memory_order_relaxed);
+    waitUs = eeWaitUs.exchange(0, std::memory_order_relaxed);
 }
 void setGsPacketHandler(GsPacketFn fn) {
     g_packetHandler = std::move(fn);
@@ -299,6 +304,12 @@ void submit(Command command, Buffer buffer, bool isolated) {
 }
 void submitGsPacket(const uint8_t *data, uint32_t size) {
     gsQueue->appendPacket(data, size);
+    // Core 2 flushes its staging batch at the end of each job; if Core 1 (EE)
+    // submits directly after draining Core 2, flush immediately so small menu
+    // and HUD packets are never left sitting in stagingBytes.
+    if (!consuming) {
+        gsQueue->flushStaging();
+    }
 }
 void flushGsPackets() {
     if (!consumingGs && gsQueue) {
@@ -315,9 +326,11 @@ void waitGs() {
 }
 void wait() {
     if (consuming || consumingGs) return;
-    if (pending) {
-        queue->drain();
+    if (pending || (gsQueue && gsQueue->hasPendingWork())) {
+        const uint64_t t0 = nowUs();
+        if (pending && queue) queue->drain();
         if (gsQueue) gsQueue->drain();
+        eeWaitUs.fetch_add(nowUs() - t0, std::memory_order_relaxed);
         pending = false;
     }
 }
