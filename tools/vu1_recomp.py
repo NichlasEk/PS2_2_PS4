@@ -267,7 +267,18 @@ def analyze_program(code: bytes):
                 return
             visit(cur + 1, depth + 1, None)
 
-        visit(s, 0, None)
+        if s > 0 and pairs[s - 1]['l_br']:
+            br = pairs[s - 1]
+            if br['l_rel'] is None:
+                conservative = True
+            else:
+                btgt = (s - 1) + 1 + br['l_rel']
+                visit(btgt, 1, None)
+                hi7_br = (br['lo'] >> 25) & 0x7F
+                if hi7_br not in (0x20, 0x21):
+                    visit(s + 1, 1, None)
+        else:
+            visit(s, 0, None)
         u_reg, u_lanes = p['u_write']
         l_reg, l_lanes = p['l_write']
         same_overlap = (u_reg != 0 and u_reg == l_reg and (u_lanes & l_lanes) != 0)
@@ -295,10 +306,23 @@ def analyze_program(code: bytes):
     # Backward liveness for MAC/status flags (non-sticky gameplay mode)
     live_in = [False] * pair_count
     live_out = [False] * pair_count
+    indirect_live = [False] * pair_count
     succs = [[] for _ in range(pair_count)]
     for s in range(pair_count):
         p = pairs[s]
         if p['e_bit']:
+            continue
+        if s > 0 and pairs[s - 1]['l_br']:
+            br = pairs[s - 1]
+            if br['l_rel'] is None:
+                indirect_live[s] = True
+            else:
+                btgt = (s - 1) + 1 + br['l_rel']
+                if 0 <= btgt < pair_count:
+                    succs[s].append(btgt)
+                hi7_br = (br['lo'] >> 25) & 0x7F
+                if hi7_br not in (0x20, 0x21) and s + 1 < pair_count:
+                    succs[s].append(s + 1)
             continue
         if p['l_br']:
             if p['l_rel'] is not None:
@@ -311,6 +335,7 @@ def analyze_program(code: bytes):
                 if s + 1 < pair_count:
                     succs[s].append(s + 1)
             else:
+                indirect_live[s] = True
                 if s + 1 < pair_count:
                     succs[s].append(s + 1)
         else:
@@ -322,7 +347,7 @@ def analyze_program(code: bytes):
         changed = False
         for s in range(pair_count - 1, -1, -1):
             p = pairs[s]
-            out_v = any(live_in[nx] for nx in succs[s])
+            out_v = indirect_live[s] or any(live_in[nx] for nx in succs[s])
             in_v = p['l_reads_flags'] or (out_v and not p['u_flags'])
             if out_v != live_out[s] or in_v != live_in[s]:
                 live_out[s] = out_v
@@ -1117,7 +1142,7 @@ def generate_snippet(captures, kernel_image=None):
     parts.append('                }')
     parts.append('            }')
     parts.append('        }')
-    parts.append('        if (s_rcMatch && runRecompiled(s_rcMatch)) goto finished;')
+    parts.append('        if (s_rcMatch && m_state.pc != 0x01d0u && runRecompiled(s_rcMatch)) goto finished;')
     parts.append('    }')
     return '\n'.join(parts) + '\n'
 
