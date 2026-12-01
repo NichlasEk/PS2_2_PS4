@@ -358,32 +358,70 @@ def analyze_program(code: bytes):
         p = pairs[s]
         p['flag_dead'] = (p['u_flags'] and not live_out[s] and not p['e_bit'] and not p['l_br'])
 
-    # Track which (reg, lanes) can EVER be written via reserveVfWrite (non-direct).
-    # Any later write to the same (reg, lanes) must also go through the pipeline so
-    # an older in-flight write can never commit after a newer direct write (WAW hazard,
-    # e.g. MUL.xyzw vf20,vf0,vf0x followed by MUL.w vf20,vf0,vf0).
-    non_direct_regs = [0] * 32
-    changed_nd = True
-    while changed_nd:
-        changed_nd = False
+    # Local WAW pipeline ordering fix: a direct write at slot s can only be clobbered
+    # by an older in-flight pipelined write issued within the preceding 3 cycles.
+    # Build reverse CFG edges (predecessors) and walk at most 3 cycles backward.
+    preds = [[] for _ in range(pair_count)]
+    for s in range(pair_count):
+        p = pairs[s]
+        if p['e_bit']:
+            continue
+        if s > 0 and pairs[s - 1]['l_br']:
+            br = pairs[s - 1]
+            if br['l_rel'] is not None:
+                btgt = (s - 1) + 1 + br['l_rel']
+                if 0 <= btgt < pair_count:
+                    preds[btgt].append(s)
+                hi7_br = (br['lo'] >> 25) & 0x7F
+                if hi7_br not in (0x20, 0x21) and s + 1 < pair_count:
+                    preds[s + 1].append(s)
+        elif p['l_br']:
+            if s + 1 < pair_count:
+                preds[s + 1].append(s)
+        else:
+            if s + 1 < pair_count:
+                preds[s + 1].append(s)
+
+    def has_recent_pipelined_write(start_slot, reg, lanes):
+        stack = [(pr, 1) for pr in preds[start_slot]]
+        seen = set()
+        while stack:
+            cur, depth = stack.pop()
+            if (cur, depth) in seen:
+                continue
+            seen.add((cur, depth))
+            cp = pairs[cur]
+            if cp['u_write'][0] == reg and not cp['upper_direct'] and (cp['u_write'][1] & lanes):
+                return True
+            if cp['l_write'][0] == reg and not cp['lower_direct'] and (cp['l_write'][1] & lanes):
+                return True
+            if depth < 3:
+                for pr in preds[cur]:
+                    stack.append((pr, depth + 1))
+        return False
+
+    changed_waw = True
+    while changed_waw:
+        changed_waw = False
         for s in range(pair_count):
             p = pairs[s]
             u_reg, u_lanes = p['u_write']
             l_reg, l_lanes = p['l_write']
-            if u_reg and p['upper_direct'] and (non_direct_regs[u_reg] & u_lanes):
+            if u_reg and p['upper_direct'] and has_recent_pipelined_write(s, u_reg, u_lanes):
                 p['upper_direct'] = False
-                changed_nd = True
-            if l_reg and p['lower_direct'] and (non_direct_regs[l_reg] & l_lanes):
+                changed_waw = True
+            if l_reg and p['lower_direct'] and has_recent_pipelined_write(s, l_reg, l_lanes):
                 p['lower_direct'] = False
-                changed_nd = True
-            if u_reg and not p['upper_direct']:
-                if (non_direct_regs[u_reg] & u_lanes) != u_lanes:
-                    non_direct_regs[u_reg] |= u_lanes
-                    changed_nd = True
-            if l_reg and not p['lower_direct']:
-                if (non_direct_regs[l_reg] & l_lanes) != l_lanes:
-                    non_direct_regs[l_reg] |= l_lanes
-                    changed_nd = True
+                changed_waw = True
+
+    # Track which (reg, lanes) can EVER be written via reserveVfWrite (non-direct)
+    non_direct_regs = [0] * 32
+    for s in range(pair_count):
+        p = pairs[s]
+        if p['u_write'][0] and not p['upper_direct']:
+            non_direct_regs[p['u_write'][0]] |= p['u_write'][1]
+        if p['l_write'][0] and not p['lower_direct']:
+            non_direct_regs[p['l_write'][0]] |= p['l_write'][1]
 
     for s in range(pair_count):
         p = pairs[s]
