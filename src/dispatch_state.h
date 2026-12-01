@@ -2,6 +2,7 @@
 #include <stdint.h>
 #include <stdatomic.h>
 #include <string.h>
+#include <smmintrin.h>
 
 typedef struct { uint64_t low, high; } Reg;
 extern Reg r[32];
@@ -243,26 +244,34 @@ enum {
 // mode: 0 = vector ft, 1 = broadcast ft[bc], 2 = q register, 3 = i register
 static inline void vu_arith(unsigned op, unsigned to_acc, unsigned fd, unsigned fs, unsigned ft,
                             unsigned dest, unsigned mode, unsigned bc) {
-    float out[4];
-    float rhs_scalar = mode == 1 ? vf[ft][bc] : (mode == 3 ? read_vi_reg() : vq);
-    for (unsigned i = 0; i < 4; ++i) {
-        if (!(dest & (8u >> i))) continue;
-        float a = vf[fs][i];
-        float b = mode == 0 ? vf[ft][i] : rhs_scalar;
-        switch (op) {
-        case VU_ADD: out[i] = guest_fadd(a, b); break;
-        case VU_SUB: out[i] = guest_fsub(a, b); break;
-        case VU_MUL: out[i] = guest_fmul(a, b); break;
-        case VU_MADD: out[i] = guest_fadd(vacc[i], guest_fmul(a, b)); break;
-        case VU_MSUB: out[i] = guest_fsub(vacc[i], guest_fmul(a, b)); break;
-        default: out[i] = 0.0f; break;
-        }
+    if (!dest) return;
+    __m128 a = _mm_loadu_ps(vf[fs]);
+    __m128 b;
+    if (mode == 0) b = _mm_loadu_ps(vf[ft]);
+    else if (mode == 1) b = _mm_set1_ps(vf[ft][bc]);
+    else if (mode == 3) b = _mm_set1_ps(read_vi_reg());
+    else b = _mm_set1_ps(vq);
+
+    __m128 res;
+    switch (op) {
+    case VU_ADD: res = _mm_add_ps(a, b); break;
+    case VU_SUB: res = _mm_sub_ps(a, b); break;
+    case VU_MUL: res = _mm_mul_ps(a, b); break;
+    case VU_MADD: res = _mm_add_ps(_mm_loadu_ps(vacc), _mm_mul_ps(a, b)); break;
+    case VU_MSUB: res = _mm_sub_ps(_mm_loadu_ps(vacc), _mm_mul_ps(a, b)); break;
+    default: res = _mm_setzero_ps(); break;
     }
-    if (to_acc) {
-        for (unsigned i = 0; i < 4; ++i)
-            if (dest & (8u >> i)) vacc[i] = out[i];
-    } else if (fd != 0) {
-        for (unsigned i = 0; i < 4; ++i)
-            if (dest & (8u >> i)) vf[fd][i] = out[i];
+
+    float *dst = to_acc ? vacc : (fd ? vf[fd] : NULL);
+    if (!dst) return;
+    if (dest == 0xFu) {
+        _mm_storeu_ps(dst, res);
+    } else {
+        // dest bit 3=x(lane0), bit 2=y(lane1), bit 1=z(lane2), bit 0=w(lane3)
+        const __m128i m = _mm_set_epi32(
+            (dest & 1u) ? -1 : 0, (dest & 2u) ? -1 : 0,
+            (dest & 4u) ? -1 : 0, (dest & 8u) ? -1 : 0);
+        __m128 old = _mm_loadu_ps(dst);
+        _mm_storeu_ps(dst, _mm_blendv_ps(old, res, _mm_castsi128_ps(m)));
     }
 }

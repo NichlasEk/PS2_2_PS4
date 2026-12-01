@@ -72,6 +72,7 @@ extern "C" void write_guest_quad(uint32_t addr, uint64_t low, uint64_t high) {
 }
 static bool iop_booted;
 bool gradius_movie_active, gradius_audio_rt_active;
+std::atomic<uint64_t> gradius_iop_busy_us{0};
 #ifdef __ORBIS__
 bool GradiusGraphics::canQueueVu() {
     if (!active() || gradius_movie_active) return false;
@@ -886,13 +887,14 @@ static void pump_window(PS2Runtime& runtime) {
         if (!ps4_fps_log) ps4_fps_log = std::fopen("/data/gradius-v-fps.log", "w");
         if (ps4_fps_log) {
             uint64_t vifUs = 0, gsUs = 0, ewUs = 0, binUs = 0, wfUs = 0, prims = 0, flushes = 0;
+            const uint64_t iopUs = gradius_iop_busy_us.exchange(0, std::memory_order_relaxed);
             gfx::takePerfUs(vifUs, gsUs, ewUs);
             ps4GnmTakePerfStats(binUs, wfUs, prims, flushes);
             const double invF = fps_frames ? (1.0 / static_cast<double>(fps_frames)) : 0.0;
             std::fprintf(ps4_fps_log,
-                         "fps=%.1f frames=%u ms=%lld vif=%.1f gs=%.1f ew=%.1f bin=%.1f wf=%.1f prims=%u fl=%u gif=%llu\n",
+                         "fps=%.1f frames=%u ms=%lld vif=%.1f gs=%.1f iop=%.1f ew=%.1f bin=%.1f wf=%.1f prims=%u fl=%u gif=%llu\n",
                          display_fps, fps_frames, (long long)fps_ms,
-                         (vifUs * 0.001) * invF, (gsUs * 0.001) * invF, (ewUs * 0.001) * invF,
+                         (vifUs * 0.001) * invF, (gsUs * 0.001) * invF, (iopUs * 0.001) * invF, (ewUs * 0.001) * invF,
                          (binUs * 0.001) * invF, (wfUs * 0.001) * invF,
                          fps_frames ? static_cast<unsigned>(prims / fps_frames) : 0u,
                          static_cast<unsigned>(flushes),

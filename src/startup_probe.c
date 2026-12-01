@@ -252,7 +252,7 @@ static unsigned translated_block(unsigned pc, unsigned *rem, unsigned *syscall_p
         --(*rem);
         return guest_memset();
     }
-    switch (pc >> 14) {
+    switch (pc >> 16) {
 #include "dispatch.inc"
     default: *unknown_pc = pc; --(*rem); return pc;
     }

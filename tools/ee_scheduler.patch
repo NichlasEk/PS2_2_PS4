@@ -1,10 +1,11 @@
 --- a/EeScheduler.cpp
 +++ b/EeScheduler.cpp
-@@ -159,8 +159,28 @@
+@@ -159,8 +159,31 @@
      assertExecutor();
      m_running.store(true, std::memory_order_release);
 
 +    extern bool gradius_audio_rt_active;
++    extern std::atomic<uint64_t> gradius_iop_busy_us;
 +    auto lastIopTime = std::chrono::steady_clock::time_point{};
      while (!m_stopRequested.load(std::memory_order_acquire))
      {
@@ -18,12 +19,14 @@
 +            {
 +                lastIopTime = now;
 +                elapsed = std::min<decltype(elapsed)>(elapsed, 100000);
++                const auto tIop0 = std::chrono::steady_clock::now();
 +                while (elapsed > 0)
 +                {
 +                    const auto step = std::min<decltype(elapsed)>(elapsed, 5000);
 +                    m_runtime.advanceIopEeCycles(static_cast<uint64_t>(step) * 294912ull / 1000ull);
 +                    elapsed -= step;
 +                }
++                gradius_iop_busy_us.fetch_add(static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - tIop0).count()), std::memory_order_relaxed);
 +            }
 +        }
          processPendingEvents();

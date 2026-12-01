@@ -148,17 +148,27 @@ def generate(elf, offset, base, build, statement):
 
     groups = {}
     for pc, lines in sorted(blocks.items()):
-        groups.setdefault(pc >> 14, []).append((pc, lines))
+        groups.setdefault(pc >> 16, []).append((pc, lines))
     output = build / 'dispatch'
     output.mkdir(exist_ok=True)
+    # Remove stale run_page_*.c files from smaller page size
+    expected_pages = {f'run_page_{page:x}.c' for page in groups}
+    for old in output.glob('run_page_*.c'):
+        if old.name not in expected_pages:
+            old.unlink()
     dispatch = []
     for page, items in groups.items():
         page_set = {pc for pc, _ in items}
-        page_special = [sp for sp in sorted(special_pcs) if (sp >> 14) == page]
+        page_special = [sp for sp in sorted(special_pcs) if (sp >> 16) == page]
         ind_special_chk = ''.join(f' || target == 0x{sp:x}u' for sp in page_special)
         body = []
         for pc, lines in items:
             no_chain = pc in special_pcs
+            block_src = '\n'.join(lines)
+            touches_r0 = ('r[0].' in block_src or 'r[0] =' in block_src or 'vu_qmfc2(0,' in block_src or 'merge_unaligned' in block_src)
+            r0_clear = 'r[0] = (Reg){0, 0}; ' if touches_r0 else ''
+            may_touch_dev = ('read_guest' in block_src or 'write_guest' in block_src or 'store_zero' in block_src or 'merge_unaligned' in block_src or 'vu_lqc2' in block_src or 'vu_sqc2' in block_src)
+            dev_chk = ' || device_touched' if may_touch_dev else ''
             rewritten = []
             for line in lines:
                 m_b = re_branch.match(line)
@@ -170,17 +180,17 @@ def generate(elf, offset, base, build, statement):
                     can_f = (not no_chain) and (f_pc in page_set) and (f_pc not in special_pcs)
                     if can_t and can_f:
                         rewritten.append(
-                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0)) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
                             f'if (taken) goto L_{t_pc:x}; else goto L_{f_pc:x};'
                         )
                     elif can_t:
                         rewritten.append(
-                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched || !taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || !taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
                             f'goto L_{t_pc:x};'
                         )
                     elif can_f:
                         rewritten.append(
-                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched || taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
+                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || taken) {{ *rem = budget; return taken ? 0x{t_pc:x}u : 0x{f_pc:x}u; }} '
                             f'goto L_{f_pc:x};'
                         )
                     else:
@@ -189,7 +199,7 @@ def generate(elf, offset, base, build, statement):
                     t_pc = int(m_d.group(1), 16)
                     if (not no_chain) and (t_pc in page_set) and (t_pc not in special_pcs):
                         rewritten.append(
-                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched) {{ *rem = budget; return 0x{t_pc:x}u; }} '
+                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0)) {{ *rem = budget; return 0x{t_pc:x}u; }} '
                             f'goto L_{t_pc:x};'
                         )
                     else:
@@ -197,7 +207,7 @@ def generate(elf, offset, base, build, statement):
                 elif line == 'return target;':
                     if not no_chain:
                         rewritten.append(
-                            f'r[0] = (Reg){{0, 0}}; if (--budget == 0 || device_touched || (target >> 14) != {page}u{ind_special_chk}) '
+                            f'{r0_clear}if (__builtin_expect(--budget == 0{dev_chk}, 0) || (target >> 16) != {page}u{ind_special_chk}) '
                             f'{{ *rem = budget; return target; }} pc = target; goto dispatch;'
                         )
                     else:
