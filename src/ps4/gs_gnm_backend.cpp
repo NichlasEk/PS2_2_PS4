@@ -24,21 +24,27 @@ constexpr uint32_t kScreenW = 1280u;
 constexpr uint32_t kScreenH = 720u;
 constexpr uint32_t kGameW = 640u;
 constexpr uint32_t kGameH = 448u;
-constexpr uint32_t kTilesX = kGameW / 8u;         // 80
-constexpr uint32_t kTilesY = kGameH / 8u;         // 56
-constexpr uint32_t kNumTiles = kTilesX * kTilesY; // 4480
+// The God of War II postprocess draws into a double-height offscreen target.
+constexpr uint32_t kRasterH = 896u;
+constexpr uint32_t kTilesX = kGameW / 8u;
+constexpr uint32_t kTilesY = kRasterH / 8u;
+constexpr uint32_t kNumTiles = kTilesX * kTilesY;
 constexpr size_t kVramSize = 4u << 20;
-constexpr size_t kLutsSize = 4u << 20;      // 0..2.1MB page LUTs, 2.1MB..3.3MB linear 32-bit Z
+constexpr size_t kLutsSize = 5u << 20;
+static_assert(0x220000u + kGameW * kRasterH * sizeof(uint32_t) <= kLutsSize);
 constexpr size_t kSceneSlotSize = 4u << 20; // 4 MiB per double-buffered scene slot
 constexpr uint32_t kMaxPrims = 8192u;
 constexpr uint32_t kMaxCluts = 512u;
 constexpr uint32_t kMaxTileIndices = 380000u;
 
 // Scene slot byte layout (matches gs_raster_cs.c):
-constexpr uint32_t kTileMetaOff = 0x000000u; // 4480 * 8 = 35840 B
-constexpr uint32_t kTileIdxOff = 0x009000u;  // up to 380000 * 4 = ~1.52 MB
+constexpr uint32_t kTileMetaOff = 0x000000u;
+constexpr uint32_t kTileIdxOff = 0x012000u;  // up to 380000 * 4 = ~1.52 MB
 constexpr uint32_t kClutPoolOff = 0x190000u; // up to 512 * 1024 = 512 KB
 constexpr uint32_t kPrimsOff = 0x220000u;    // up to 8192 * 128 = 1 MB
+
+static_assert(kNumTiles * 8u <= kTileIdxOff);
+static_assert(kTileIdxOff + kMaxTileIndices * 4u <= kClutPoolOff);
 
 #include "gs_raster_bin.inc"
 #include "scanout_ct32_bin.inc"
@@ -211,6 +217,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   // Per-frame staging lists (8x8 tile binning)
   struct PrimBBox { uint8_t tx0, ty0, tx1, ty1; };
   struct BinScratch {
+    uint32_t tileRows = 0;
     std::vector<PrimBBox> bboxes;
     std::vector<uint32_t> tileCounts;
     std::vector<uint32_t> tileCursor;
@@ -439,6 +446,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
                        const std::vector<std::array<uint32_t, 256>> &cluts,
                        BinScratch &sc) {
     std::fill(sc.tileCounts.begin(), sc.tileCounts.end(), 0u);
+    sc.tileRows = 0;
     sc.bboxes.resize(prims.size());
     auto &bboxes = sc.bboxes;
     for (size_t i = 0; i < prims.size(); ++i) {
@@ -470,6 +478,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
       uint8_t tx1 = static_cast<uint8_t>(ix1 >> 3);
       uint8_t ty0 = static_cast<uint8_t>(iy0 >> 3);
       uint8_t ty1 = static_cast<uint8_t>(iy1 >> 3);
+      sc.tileRows = std::max(sc.tileRows, uint32_t(ty1) + 1u);
       bboxes[i] = {tx0, ty0, tx1, ty1};
       for (uint32_t ty = ty0; ty <= ty1; ++ty)
         for (uint32_t tx = tx0; tx <= tx1; ++tx)
@@ -478,13 +487,13 @@ class GSPs4GnmBackend final : public GSRasterBackend {
 
     uint32_t totalIdx = 0;
     auto *meta = reinterpret_cast<uint32_t *>(scene + kTileMetaOff);
-    for (uint32_t t = 0; t < kNumTiles; ++t) {
+    for (uint32_t t = 0; t < sc.tileRows * kTilesX; ++t) {
       sc.tileCursor[t] = totalIdx;
       meta[t * 2u + 0u] = kTileIdxOff + totalIdx * 4u;
       meta[t * 2u + 1u] = sc.tileCounts[t];
       totalIdx += sc.tileCounts[t];
     }
-    if (totalIdx > kMaxTileIndices)
+    if (totalIdx == 0u || totalIdx > kMaxTileIndices)
       return false;
 
     auto *idxOut = reinterpret_cast<uint32_t *>(scene + kTileIdxOff);
@@ -504,7 +513,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
   }
 
   void emitRasterDispatch(Pm4Builder &pm4, uint8_t *scene, uint32_t fbp, uint32_t fbw,
-                          uint32_t fpsm, uint32_t zbp) const {
+                          uint32_t fpsm, uint32_t zbp, uint32_t tileRows) const {
     const uint64_t rasterAddr = reinterpret_cast<uint64_t>(rasterShaderMem_);
     uint32_t rPgm[2] = {static_cast<uint32_t>(rasterAddr >> 8),
                         static_cast<uint32_t>(rasterAddr >> 40)};
@@ -528,7 +537,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
     rUser[14] = kPrimsOff;
     rUser[15] = kClutPoolOff;
     pm4.setShRegCompute(0x240u, rUser, 16);
-    pm4.dispatchDirect(kTilesX, kTilesY, 1u);
+    pm4.dispatchDirect(kTilesX, tileRows, 1u);
   }
 
   void flushWorkerLoop() {
@@ -551,7 +560,7 @@ class GSPs4GnmBackend final : public GSRasterBackend {
       Pm4Builder pm4{job.dcb, 0};
       if (ok) {
         pm4.computeBarrier();
-        emitRasterDispatch(pm4, job.scene, job.fbp, job.fbw, job.fpsm, job.zbp);
+        emitRasterDispatch(pm4, job.scene, job.fbp, job.fbw, job.fpsm, job.zbp, flushScratch_.tileRows);
         pm4.computeBarrier();
       }
       {
@@ -660,7 +669,7 @@ public:
     xferActive_ = false;
     xferX_ = xferY_ = xferCopied_ = 0u;
     if (initialized_ && lutsPtr_) {
-      memset(lutsPtr_ + 0x220000u, 0, kGameW * kGameH * 4u);
+      memset(lutsPtr_ + 0x220000u, 0, kGameW * kRasterH * 4u);
     }
   }
 
@@ -838,31 +847,36 @@ public:
     }
   }
 
+  void prepareRasterTargetLocked(const GSContext &ctx) {
+    const uint32_t fbw = ctx.frame.fbw ? ctx.frame.fbw : 10u;
+    if (!prims_.empty() &&
+        (ctx.frame.fbp != lastFbp_ || fbw != lastFbw_ || ctx.frame.psm != lastFpsm_ ||
+         ctx.zbuf.zbp != lastZbp_ || prims_.size() >= kMaxPrims))
+      flushRasterOnlyLocked();
+    lastFbp_ = ctx.frame.fbp;
+    lastFbw_ = fbw;
+    lastFpsm_ = ctx.frame.psm;
+    lastZbp_ = ctx.zbuf.zbp;
+  }
+
   bool ClearFramebuffer(const GSContext &ctx, uint32_t rgba) override {
     std::lock_guard<std::mutex> lock(mutex_);
     if (!initialized_)
       return false;
-    if (!prims_.empty() && (ctx.frame.fbp != lastFbp_ || ctx.frame.psm != lastFpsm_))
-      flushRasterOnlyLocked();
-    if (prims_.size() >= kMaxPrims)
-      flushRasterOnlyLocked();
-    lastFbp_ = ctx.frame.fbp;
-    lastFbw_ = ctx.frame.fbw ? ctx.frame.fbw : 10u;
-    lastFpsm_ = ctx.frame.psm;
-    lastZbp_ = ctx.zbuf.zbp;
+    prepareRasterTargetLocked(ctx);
     GpuPrim gp{};
     gp.fx0 = static_cast<float>(ctx.scissor.x0);
     gp.fy0 = static_cast<float>(ctx.scissor.y0);
     gp.fx1 = static_cast<float>(std::min<uint32_t>(kGameW, ctx.scissor.x1 + 1u));
-    gp.fy1 = static_cast<float>(std::min<uint32_t>(kGameH, ctx.scissor.y1 + 1u));
+    gp.fy1 = static_cast<float>(std::min<uint32_t>(kRasterH, ctx.scissor.y1 + 1u));
     gp.rgba1 = rgba;
     gp.fogAndFlags = 1u << 24;
     gp.clutAndPsm = 1u << 30;
     gp.testReg = 1u << 19;
     gp.sc0 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x0) |
-             (std::min<uint32_t>(kGameH - 1u, ctx.scissor.y0) << 16);
+             (std::min<uint32_t>(kRasterH - 1u, ctx.scissor.y0) << 16);
     gp.sc1 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x1) |
-             (std::min<uint32_t>(kGameH - 1u, ctx.scissor.y1) << 16);
+             (std::min<uint32_t>(kRasterH - 1u, ctx.scissor.y1) << 16);
     gp.fbmsk = ctx.frame.fbmsk;
     prims_.push_back(gp);
     return true;
@@ -891,8 +905,8 @@ public:
 
     const uint32_t scx0 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x0);
     const uint32_t scx1 = std::min<uint32_t>(kGameW - 1u, ctx.scissor.x1);
-    const uint32_t scy0 = std::min<uint32_t>(kGameH - 1u, ctx.scissor.y0);
-    const uint32_t scy1 = std::min<uint32_t>(kGameH - 1u, ctx.scissor.y1);
+    const uint32_t scy0 = std::min<uint32_t>(kRasterH - 1u, ctx.scissor.y0);
+    const uint32_t scy1 = std::min<uint32_t>(kRasterH - 1u, ctx.scissor.y1);
     if (scx0 > scx1 || scy0 > scy1)
       return;
 
@@ -954,15 +968,7 @@ public:
       fz1 = static_cast<float>(v1.z);
     }
 
-    if (!prims_.empty() &&
-        (ctx.frame.fbp != lastFbp_ || ctx.frame.psm != lastFpsm_ || prims_.size() >= kMaxPrims)) {
-      flushRasterOnlyLocked();
-    }
-
-    lastFbp_ = ctx.frame.fbp;
-    lastFbw_ = ctx.frame.fbw ? ctx.frame.fbw : 10u;
-    lastFpsm_ = ctx.frame.psm;
-    lastZbp_ = ctx.zbuf.zbp;
+    prepareRasterTargetLocked(ctx);
 
     GpuPrim &gp = prims_.emplace_back();
     gp.fx0 = fx0; gp.fy0 = fy0; gp.fz0 = fz0;
@@ -1102,7 +1108,8 @@ public:
                     (wmt << 28) | (primKind << 30);
 
     const uint32_t zmsk = ctx.zbuf.zmask ? 1u : 0u;
-    gp.testReg = static_cast<uint32_t>(ctx.test & 0x7FFFFull) | (zmsk << 19);
+    const uint32_t depthFormat = encodeFpsm(ctx.zbuf.psm & 0x0fu);
+    gp.testReg = static_cast<uint32_t>(ctx.test & 0x7FFFFull) | (zmsk << 19) | (depthFormat << 20);
     gp.alphaReg = static_cast<uint32_t>(ctx.alpha & 0xFFull) |
                   static_cast<uint32_t>((ctx.alpha >> 24) & 0xFF00u) |
                   (uint32_t(st.texa.ta0) << 16) | (uint32_t(st.texa.ta1) << 24);
@@ -1306,7 +1313,7 @@ public:
     Pm4Builder pm4{dcb, 0};
     pm4.computeBarrier();
     if (hasPrims) {
-      emitRasterDispatch(pm4, scene, sourceFbp, rasterFbw, rasterFpsm, rasterZbp);
+      emitRasterDispatch(pm4, scene, sourceFbp, rasterFbw, rasterFpsm, rasterZbp, presentScratch_.tileRows);
       pm4.computeBarrier();
     }
 
@@ -1344,7 +1351,7 @@ public:
     if (cheatOpen && overlayScene) {
       buildCheatMenuOverlay(overlayPrims_, originX, originY1);
       if (binScene(overlayScene, overlayPrims_, emptyCluts_, presentScratch_)) {
-        emitRasterDispatch(pm4, overlayScene, fbp, fbw, GS_PSM_CT32, 0u);
+        emitRasterDispatch(pm4, overlayScene, fbp, fbw, GS_PSM_CT32, 0u, presentScratch_.tileRows);
         pm4.computeBarrier();
         // Restore scanout_ct32_cs shader state after overlay raster dispatch
         pm4.setShRegCompute(0x20Cu, sPgm, 2);
@@ -1357,10 +1364,15 @@ public:
     const uint64_t fbAddr =
         reinterpret_cast<uint64_t>(static_cast<uint8_t *>(mapping_) + fbSlot * kFbStride);
 
-    // Store the 4 scanout parameters in this DCB's private LUT slot so async GPU frames never race.
+    // Store the scanout parameters in this DCB's private LUT slot so async GPU frames never race.
     scanLut[2048u] = fbp * 8192u;
     scanLut[2049u] = fbw;
     scanLut[2050u] = originX;
+    const uint64_t display = (en2 && !en1) ? req.display2 : req.display1;
+    const uint32_t dw = (display >> 32) & 0xfffu;
+    const uint32_t magh = (display >> 23) & 15u;
+    const uint32_t visibleWidth = dw ? (dw + 1u) / (magh + 1u) : kGameW;
+    scanLut[2052u] = ((visibleWidth << 16) + 480u) / 960u;
     scanLut[2051u] = (originY1 & 0x7FFu) | ((originY2 & 0x7FFu) << 11) | (blendAlp << 22);
 
     uint32_t sUser[16];

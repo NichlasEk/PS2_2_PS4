@@ -5,7 +5,11 @@
 #include <smmintrin.h>
 
 typedef struct { uint64_t low, high; } Reg;
+#ifdef GOW2_DIRECT_GPR
+extern Reg *r;
+#else
 extern Reg r[32];
+#endif
 extern uint64_t hi[2], lo[2];
 extern unsigned sa, fcr_written;
 extern float f[32], acc;
@@ -13,6 +17,16 @@ extern float vf[32][4], vacc[4], vq;
 extern unsigned device_touched;
 extern volatile unsigned gradius_cheat_invincible;
 extern volatile unsigned gradius_cheat_inf_lives;
+// Compare EE encodings directly, including exponent 255 and signed zero.
+static inline float guest_minmax(float a, float b, int maximum) {
+    uint32_t x, y;
+    memcpy(&x, &a, sizeof(x));
+    memcpy(&y, &b, sizeof(y));
+    uint32_t key_x = x & 0x80000000u ? ~x : (x ^ 0x80000000u);
+    uint32_t key_y = y & 0x80000000u ? ~y : (y ^ 0x80000000u);
+    return (maximum ? key_x > key_y : key_x < key_y) ? a : b;
+}
+
 static inline uint64_t sx32(uint32_t x) { return (uint64_t)(int64_t)(int32_t)x; }
 #ifdef PS2RECOMP_KERNEL
 extern unsigned char *guest_ram_base;
@@ -61,6 +75,9 @@ float guest_fsub_slow(float a, float b);
 float guest_fmul_slow(float a, float b);
 float guest_fdiv_slow(float a, float b);
 float guest_fsqrt_slow(float a);
+#ifdef GOW2_DIRECT_GPR
+float gow2_frsqrt(float a, float b);
+#endif
 static inline int ps2_fnormal_c(float x) {
     uint32_t b;
     memcpy(&b, &x, 4);
@@ -103,7 +120,22 @@ void write_vclip(unsigned value);
 float read_vi_reg(void);
 void write_vi_reg(uint32_t bits);
 void store_zero(uint32_t addr, unsigned size);
-void merge_unaligned(uint32_t addr, unsigned reg, unsigned width, int left, int store);
+// Little-endian LDL/LDR/SDL/SDR merge bytes up to the aligned boundary.
+static inline void merge_unaligned(uint32_t addr, unsigned reg, unsigned width, int left, int store) {
+    unsigned offset = addr & (width - 1);
+    unsigned count = left ? offset + 1 : width - offset;
+    uint32_t first = left ? addr - offset : addr;
+    unsigned reg_offset = left ? width - count : 0;
+    for (unsigned i = 0; i < count; ++i) {
+        unsigned shift = 8 * (reg_offset + i);
+        if (store) write_guest(first + i, 1, r[reg].low >> shift);
+        else {
+            uint64_t byte = read_guest(first + i, 1);
+            r[reg].low = (r[reg].low & ~(UINT64_C(255) << shift)) | (byte << shift);
+        }
+    }
+    if (!store && width == 4) r[reg].low = sx32(r[reg].low);
+}
 unsigned guest_irq_status(void);
 void guest_write_cop0(unsigned reg, uint32_t value);
 unsigned guest_eret(void);
@@ -114,6 +146,63 @@ static inline Reg subtract_bytes(Reg a, Reg b) {
     const unsigned char *src = (const unsigned char *)&b;
     for (unsigned i = 0; i < sizeof(Reg); ++i) dst[i] -= src[i];
     return a;
+}
+
+static inline Reg guest_pextw(uint64_t rs, uint64_t rt) {
+    return (Reg){(uint32_t)rt | (rs << 32),
+                 (rt >> 32) | (rs & UINT64_C(0xffffffff00000000))};
+}
+
+static inline Reg guest_pextlw(Reg rs, Reg rt) { return guest_pextw(rs.low, rt.low); }
+
+static inline Reg guest_pexth(uint64_t rs, uint64_t rt) {
+    __m128i lanes = _mm_unpacklo_epi16(_mm_cvtsi64_si128(rt), _mm_cvtsi64_si128(rs));
+    Reg result;
+    memcpy(&result, &lanes, sizeof(result));
+    return result;
+}
+
+static inline void guest_pmulth(unsigned rd, Reg rs, Reg rt) {
+    int16_t a[8], b[8];
+    uint32_t products[8], even[4];
+    memcpy(a, &rs, sizeof(a));
+    memcpy(b, &rt, sizeof(b));
+    for (unsigned i = 0; i < 8; ++i)
+        products[i] = (uint32_t)((int32_t)a[i] * b[i]);
+    for (unsigned bank = 0; bank < 2; ++bank) {
+        memcpy(&lo[bank], &products[4 * bank], sizeof(uint64_t));
+        memcpy(&hi[bank], &products[4 * bank + 2], sizeof(uint64_t));
+    }
+    if (rd) {
+        for (unsigned i = 0; i < 4; ++i) even[i] = products[2 * i];
+        memcpy(&r[rd], even, sizeof(even));
+    }
+}
+
+static inline Reg guest_pceqw(Reg rs, Reg rt) {
+    __m128i a, b;
+    memcpy(&a, &rs, sizeof(a));
+    memcpy(&b, &rt, sizeof(b));
+    __m128i equal = _mm_cmpeq_epi32(a, b);
+    Reg result;
+    memcpy(&result, &equal, sizeof(result));
+    return result;
+}
+
+static inline uint64_t guest_pack_halfwords(Reg r) {
+    return (r.low & 0xffffu) | ((r.low >> 16) & 0xffff0000u) |
+           ((r.high & 0xffffu) << 32) | ((r.high >> 32) << 48);
+}
+
+static inline Reg guest_ppacw(Reg rs, Reg rt) {
+    return (Reg){(uint32_t)rt.low | (rt.high << 32),
+                 (uint32_t)rs.low | (rs.high << 32)};
+}
+
+static inline Reg guest_pexew(Reg rt) {
+    const uint64_t upper_word = UINT64_C(0xffffffff00000000);
+    return (Reg){(rt.low & upper_word) | (uint32_t)rt.high,
+                 (rt.high & upper_word) | (uint32_t)rt.low};
 }
 
 static inline Reg guest_prot3w(Reg rt) {
@@ -224,6 +313,51 @@ static inline void vu_qmfc2(unsigned rt, unsigned fs) {
     if (rt == 0) return;
     memcpy(&r[rt].low, &vf[fs][0], 8);
     memcpy(&r[rt].high, &vf[fs][2], 8);
+}
+
+static inline void vu_move_lanes(unsigned ft, unsigned fs, unsigned mask, unsigned rotation) {
+    uint32_t source[4];
+    memcpy(source, vf[fs], sizeof(source));
+    for (unsigned lane = 0; lane < 4; ++lane)
+        if (mask & (8u >> lane))
+            memcpy(&vf[ft][lane], &source[(lane + rotation) & 3u], sizeof(uint32_t));
+}
+
+static inline void vu_minmax_bc(unsigned fd, unsigned fs, unsigned ft, unsigned dest,
+                                unsigned bc, int maximum) {
+    if (!fd) return;
+    float broadcast = vf[ft][bc];
+    for (unsigned lane = 0; lane < 4; ++lane)
+        if (dest & (8u >> lane))
+            vf[fd][lane] = guest_minmax(vf[fs][lane], broadcast, maximum);
+}
+
+static inline void vu_convert_lanes(unsigned ft, unsigned fs, unsigned mask, unsigned frac, int to_int) {
+    if (!ft) return;
+    const float scale = (float)(1u << frac);
+    for (unsigned i = 0; i < 4; ++i) {
+        if (!(mask & (8u >> i))) continue;
+        int32_t n;
+        if (to_int) {
+            n = guest_cvt_word(vf[fs][i] * scale);
+            memcpy(&vf[ft][i], &n, sizeof(n));
+        } else {
+            memcpy(&n, &vf[fs][i], sizeof(n));
+            vf[ft][i] = (float)n / scale;
+        }
+    }
+}
+
+static inline void vu_outer_product(unsigned fd, unsigned fs, unsigned ft, unsigned mask, int to_acc) {
+    if (!to_acc && !fd) return;
+    float product[3];
+    for (unsigned i = 0; i < 3; ++i)
+        product[i] = guest_fmul(vf[fs][(i + 1) % 3], vf[ft][(i + 2) % 3]);
+    for (unsigned i = 0; i < 3; ++i) {
+        if (!(mask & (8u >> i))) continue;
+        if (to_acc) vacc[i] = product[i];
+        else vf[fd][i] = guest_fsub(vacc[i], product[i]);
+    }
 }
 
 static inline void vu_vclip(unsigned fs, unsigned ft) {

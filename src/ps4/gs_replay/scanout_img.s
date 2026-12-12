@@ -4,7 +4,7 @@ scanout_ct32_cs:
     // User SGPRs (16):
     //   s[0:7]   = T# VideoOut 2D linear 1280x720 B8G8R8A8_UNORM framebuffer
     //   s[8:11]  = V# PS2 VRAM (4 MiB) or linear RGBA movie buffer (when fbw == 0)
-    //   s[12:15] = V# CT32 64x32 page offset LUT (2048 u32) + 4 params at byte offset 8192
+    //   s[12:15] = V# CT32 64x32 page offset LUT (2048 u32) + scanout params at byte offset 8192
     //              CT32 mode (fbw != 0): [0]=basePtr (fbp*8192), [1]=fbw, [2]=originX, [3]=originY1|(originY2<<11)|(alp<<22)
     //              RGBA mode (fbw == 0): [0]=scaleX_fp16, [1]=0, [2]=movieW, [3]=scaleY_fp16
     // System SGPRs:
@@ -23,8 +23,10 @@ scanout_ct32_cs:
     v_lshlrev_b32_e64 v3, 3, s17
     v_add_i32 v3, vcc, v3, v1
 
-    // Map 960x720 -> 640x448: gx = (dx * 43691) >> 16, gy = (dy * 40778) >> 16
-    s_mov_b32 s25, 43691
+    // Horizontal scale comes from DISPLAY.DW and MAGH for the active circuit.
+    s_mov_b32 s24, 8208
+    s_buffer_load_dword s25, s[12:15], s24
+    s_waitcnt lgkmcnt(0)
     v_mul_lo_u32 v14, v2, s25
     v_lshrrev_b32 v14, 16, v14
     s_mov_b32 s25, 40778

@@ -32,7 +32,7 @@ class Disc:
         return (struct.unpack_from('<I', record, 2)[0],
                 struct.unpack_from('<I', record, 10)[0])
 
-    def lookup(self, path):
+    def locate(self, path):
         extent = self.root
         for component in re.split(r'[\\/]+', path.strip('\\/')):
             data = self.read(*extent)
@@ -50,7 +50,10 @@ class Disc:
                 pos += length
             else:
                 raise ValueError(f'Missing disc entry {component}')
-        return self.read(*extent)
+        return extent
+
+    def lookup(self, path):
+        return self.read(*self.locate(path))
 
 
 def main():

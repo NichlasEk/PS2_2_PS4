@@ -188,7 +188,7 @@ bindOpcode:
     return setup, dispatch
 
 
-def generate(core, vu, profile, limit, recomp_captures=None, kernel_image=None):
+def generate(core, vu, profile, limit, recomp_captures=None, kernel_image=None, direct_jr=False):
     if profile is None and (kernel_image or recomp_captures):
         profile = []  # Whole-program compilation with generic fallback.
     upper = vu / 'ps2_vu1_upper.cpp'
@@ -295,7 +295,7 @@ def generate(core, vu, profile, limit, recomp_captures=None, kernel_image=None):
     recomp_hdr = ''
     if recomp_captures or kernel_image:
         import vu1_recomp
-        recomp_code = vu1_recomp.generate_snippet(recomp_captures or [], kernel_image)
+        recomp_code = vu1_recomp.generate_snippet(recomp_captures or [], kernel_image, direct_jr=direct_jr)
         if recomp_code:
             recomp_hdr = '#include <smmintrin.h>\n'
     loop = setup + recomp_code + loop[:i] + dispatch + loop[i:]
@@ -318,7 +318,8 @@ if __name__ == '__main__':
     ap.add_argument('--recomp-kernel-image', type=Path, help='local Gradius V EE load segment for known VU1 uploads')
     ap.add_argument('--recomp-capture', type=Path, action='append', help='VU1 replay capture for static whole-program SSE4.1 recompilation')
     ap.add_argument('--limit', type=int, default=256)
+    ap.add_argument('--direct-jr', action='store_true', help='read current VI directly for JR/JALR (God of War II)')
     args = ap.parse_args()
-    result = generate(args.core.read_text(), args.vu.resolve(), args.profile, args.limit, args.recomp_capture, args.recomp_kernel_image)
+    result = generate(args.core.read_text(), args.vu.resolve(), args.profile, args.limit, args.recomp_capture, args.recomp_kernel_image, args.direct_jr)
     if not args.output.exists() or args.output.read_text() != result:
         args.output.write_text(result)

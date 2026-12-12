@@ -1,0 +1,262 @@
+--- a/vu_core.cpp
++++ b/vu_core.cpp
+@@ -12,10 +12,23 @@
+ #include <cstring>
+ #include <filesystem>
+ #include <limits>
++#include <span>
++#ifdef GOW2_RECORD_VU
++#include "native/vu_profile.h"
++#endif
+ #include <ps2_log.h>
+ 
+ namespace
+ {
++    // Each VU instruction pair issues at most two flags or two vector results.
++    // These results become visible four cycles later, in upper/lower issue order.
++    template <typename Entry, size_t N>
++    auto fmacSlots(std::array<Entry, N> &pool, uint64_t cycle)
++    {
++        static_assert(N >= 8);
++        return std::span<Entry, 2>(pool.data() + 2 * (cycle & 3u), 2);
++    }
++
+     constexpr uint8_t laneForComponent(uint32_t component)
+     {
+         return static_cast<uint8_t>(1u << (3u - component));
+@@ -197,12 +210,29 @@
+ void VU1Interpreter::normalizeFmacResult(float *result, uint8_t dest,
+                                          uint8_t laneFlags[4])
+ {
++    const unsigned op = m_currentUpperInstruction & 63u;
++    const unsigned fn = op < 60u ? op : ((m_currentUpperInstruction >> 4) & 124u) | (op & 3u);
++    // For a single rounded add/subtract/multiply, an interior normal float
++    // has the exact result's sign and cannot carry zero/underflow/overflow.
++    // Product-sums can cancel after intermediate rounding and need the exact path.
++    const bool single = fn < 8u || (fn >= 0x18u && fn <= 0x1cu) || fn == 0x1eu ||
++                        fn == 0x20u || fn == 0x22u || fn == 0x24u || fn == 0x26u ||
++                        fn == 0x28u || fn == 0x2au || fn == 0x2cu;
+     for (uint32_t component = 0; component < 4u; ++component)
+     {
+         laneFlags[component] = 0u;
+         if ((dest & laneForComponent(component)) == 0u)
+             continue;
+ 
++        uint32_t bits;
++        std::memcpy(&bits, &result[component], sizeof(bits));
++        const uint32_t magnitude = bits & 0x7fffffffu;
++        if (single && magnitude > 0x00800000u && magnitude < 0x7f7fffffu)
++        {
++            laneFlags[component] = (bits >> 31) << 1;
++            continue;
++        }
++
+         long double exactResult = 0.0L;
+         if (calculateFmacExactResult(component, exactResult))
+         {
+@@ -477,13 +507,14 @@
+             right = normalizeOperand(m_state.vf[ft][component]);
+         }
+ 
+-        float product = left * right;
+-        const long double exactProduct = static_cast<long double>(left) * static_cast<long double>(right);
+-        const uint8_t productFlags = normalizeFmacExactResult(product, exactProduct);
+-        // Product-sum instructions report Z/S/U/O from the add/subtract result
+-        // as current flags, while every product condition accumulates into the
+-        // corresponding sticky flag.
+-        extraSticky |= productFlags & 0xFu;
++        // A product of two normalized binary32 operands fits exactly in binary64.
++        // Only its sign and range feed sticky flags. No rounded float is consumed.
++        const double product = static_cast<double>(left) * right;
++        const double magnitude = std::fabs(product);
++        extraSticky |= std::signbit(product) ? 2u : 0u;
++        if (magnitude == 0.0) extraSticky |= 1u;
++        else if (magnitude < std::numeric_limits<float>::min()) extraSticky |= 5u;
++        else if (magnitude > std::numeric_limits<float>::max()) extraSticky |= 8u;
+     }
+     return extraSticky;
+ }
+@@ -515,7 +546,8 @@
+     }
+ 
+     FlagPipelineEntry *entry = nullptr;
+-    for (FlagPipelineEntry &candidate : m_flagPipeline)
++    static_assert(kFmacLatency == 4);
++    for (FlagPipelineEntry &candidate : fmacSlots(m_flagPipeline, m_cycle))
+     {
+         if (!candidate.valid)
+         {
+@@ -558,13 +590,13 @@
+ 
+ void VU1Interpreter::queueFsset(uint16_t immediate)
+ {
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    for (FlagPipelineEntry &entry : fmacSlots(m_flagPipeline, m_cycle))
+     {
+         if (entry.valid && entry.issueCycle == m_cycle)
+             entry.writesStatus = false;
+     }
+ 
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    for (FlagPipelineEntry &entry : fmacSlots(m_flagPipeline, m_cycle))
+     {
+         if (!entry.valid)
+         {
+@@ -583,7 +615,7 @@
+ void VU1Interpreter::queueClip(uint32_t clip)
+ {
+     m_workingClip = ((m_workingClip << 6) | (clip & 0x3Fu)) & 0xFFFFFFu;
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    for (FlagPipelineEntry &entry : fmacSlots(m_flagPipeline, m_cycle))
+     {
+         if (!entry.valid)
+         {
+@@ -602,12 +634,12 @@
+ void VU1Interpreter::queueFcset(uint32_t clip)
+ {
+     m_workingClip = clip & 0xFFFFFFu;
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    for (FlagPipelineEntry &entry : fmacSlots(m_flagPipeline, m_cycle))
+     {
+         if (entry.valid && entry.issueCycle == m_cycle)
+             entry.writesClip = false;
+     }
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    for (FlagPipelineEntry &entry : fmacSlots(m_flagPipeline, m_cycle))
+     {
+         if (!entry.valid)
+         {
+@@ -654,7 +686,8 @@
+ 
+ void VU1Interpreter::queueStore(uint32_t address, const uint32_t words[4], uint8_t laneMask)
+ {
+-    for (PendingStore &store : m_storePipeline)
++    // A lower instruction can queue one store, which commits on the next cycle.
++    for (PendingStore &store : std::span(m_storePipeline).first<1>())
+     {
+         if (!store.valid)
+         {
+@@ -674,7 +707,7 @@
+ {
+     if (reg == 0u || laneMask == 0u)
+         return;
+-    for (PendingVfWrite &write : m_vfWritePipeline)
++    for (PendingVfWrite &write : fmacSlots(m_vfWritePipeline, m_cycle + latency))
+     {
+         if (!write.valid)
+         {
+@@ -721,7 +754,9 @@
+ {
+     if (laneMask == 0u)
+         return;
+-    for (PendingAccWrite &write : m_accWritePipeline)
++    // One upper ACC result can be pending until the next pair issues.
++    static_assert(kAccForwardLatency == 1);
++    for (PendingAccWrite &write : std::span(m_accWritePipeline).first<1>())
+     {
+         if (!write.valid)
+         {
+@@ -744,7 +779,7 @@
+ 
+ void VU1Interpreter::commitReadyPipelines()
+ {
+-    for (FlagPipelineEntry &entry : m_flagPipeline)
++    for (FlagPipelineEntry &entry : fmacSlots(m_flagPipeline, m_cycle))
+     {
+         if (!entry.valid || entry.readyCycle > m_cycle)
+             continue;
+@@ -782,7 +817,7 @@
+         }
+     }
+ 
+-    for (PendingStore &store : m_storePipeline)
++    for (PendingStore &store : std::span(m_storePipeline).first<1>())
+     {
+         if (!store.valid || store.readyCycle > m_cycle)
+             continue;
+@@ -800,7 +835,7 @@
+         store = {};
+     }
+ 
+-    for (PendingVfWrite &write : m_vfWritePipeline)
++    for (PendingVfWrite &write : fmacSlots(m_vfWritePipeline, m_cycle))
+     {
+         if (!write.valid || write.readyCycle > m_cycle)
+             continue;
+@@ -824,7 +859,7 @@
+         write = {};
+     }
+ 
+-    for (PendingAccWrite &write : m_accWritePipeline)
++    for (PendingAccWrite &write : std::span(m_accWritePipeline).first<1>())
+     {
+         if (!write.valid || write.readyCycle > m_cycle)
+             continue;
+@@ -965,7 +1000,7 @@
+     for (const FlagPipelineEntry &entry : m_flagPipeline)
+         if (entry.valid)
+             return true;
+-    for (const PendingStore &store : m_storePipeline)
++    for (const PendingStore &store : std::span(m_storePipeline).first<1>())
+         if (store.valid)
+             return true;
+     for (const PendingVfWrite &write : m_vfWritePipeline)
+@@ -974,7 +1009,7 @@
+     for (const PendingViWrite &write : m_viWritePipeline)
+         if (write.valid)
+             return true;
+-    for (const PendingAccWrite &write : m_accWritePipeline)
++    for (const PendingAccWrite &write : std::span(m_accWritePipeline).first<1>())
+         if (write.valid)
+             return true;
+     return false;
+@@ -1066,11 +1101,8 @@
+         }
+     }
+ 
+-    for (uint32_t reg = 1; reg < m_viReady.size(); ++reg)
+-    {
+-        if ((decoded.lowerUsage.viWrite & (1u << reg)) != 0u)
+-            m_viReady[reg] = m_cycle + (decoded.lowerUsage.viLatency != 0u ? decoded.lowerUsage.viLatency : decoded.lowerUsage.latency);
+-    }
++    for (unsigned regs = decoded.lowerUsage.viWrite & 0xfffeu; regs; regs &= regs - 1u)
++        m_viReady[__builtin_ctz(regs)] = m_cycle + (decoded.lowerUsage.viLatency ? decoded.lowerUsage.viLatency : decoded.lowerUsage.latency);
+     for (uint32_t component = 0; component < 4u; ++component)
+     {
+         if ((decoded.upperUsage.accWrite & laneForComponent(component)) != 0u)
+@@ -1645,6 +1677,14 @@
+             break;
+ 
+         const DecodedInstructionPair decoded = getDecodedInstructionPairForPc(vuCode, codeSize, memory, m_state.pc);
++#ifdef GOW2_RECORD_VU
++        static thread_local unsigned sampleInterval;
++        if (m_unit == Unit::VU1 && ++sampleInterval == 16381u)
++        {
++            sampleInterval = 0;
++            GradiusVuProfile::record(m_state.pc, decoded.lower, decoded.upper);
++        }
++#endif
+         if (decoded.upperUsage.reserved || decoded.lowerUsage.reserved)
+         {
+             reportReservedInstruction(decoded.upperUsage.reserved, decoded.upperUsage.reserved ? decoded.upper : decoded.lower);
+@@ -1665,17 +1705,9 @@
+         if (m_cycle >= budgetEnd)
+             break;
+ 
+-        uint8_t writtenVi = 0u;
+-        int32_t oldVi = 0;
+-        for (uint32_t reg = 1; reg < 16u; ++reg)
+-        {
+-            if ((decoded.lowerUsage.viWrite & (1u << reg)) != 0u)
+-            {
+-                writtenVi = static_cast<uint8_t>(reg);
+-                oldVi = m_state.vi[reg];
+-                break;
+-            }
+-        }
++        const unsigned viWrites = decoded.lowerUsage.viWrite & 0xfffeu;
++        const uint8_t writtenVi = viWrites ? __builtin_ctz(viWrites) : 0u;
++        const int32_t oldVi = m_state.vi[writtenVi];
+ 
+         const VfAccess upperWrite = decoded.upperUsage.vfWrite;
+         const VfAccess lowerWrite = decoded.lowerUsage.vfWrite;

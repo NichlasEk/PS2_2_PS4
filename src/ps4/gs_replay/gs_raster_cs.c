@@ -187,7 +187,7 @@ void cs_main(u32x4 vram, u32x4 luts, u32x4 scene,
     (void)zbpFbw;
     u32 x = (tgid_x << 3) + tid_x;
     u32 y = (tgid_y << 3) + tid_y;
-    if (x >= 640u || y >= 448u)
+    if (x >= 640u || y >= 896u)
         return;
 
     u32 tileId = tgid_y * 80u + tgid_x;
@@ -256,11 +256,13 @@ void cs_main(u32x4 vram, u32x4 luts, u32x4 scene,
             hit &= (w0 >= -1.0e-5f && w1 >= -1.0e-5f && w2 >= -1.0e-5f) ? 1u : 0u;
             zf = fz0 * w0 + fz1 * w1 + fz2 * w2;
         } else if (primKind == 1u) { // SPRITE
-            hit &= (px >= fx0 && px < fx1 && py >= fy0 && py < fy1) ? 1u : 0u;
+            // GS sprite coverage and UV interpolation sample at integer raster coordinates.
+            float sx = (float)x, sy = (float)y;
+            hit &= (sx >= fx0 && sx < fx1 && sy >= fy0 && sy < fy1) ? 1u : 0u;
             float dx = fx1 - fx0;
             float dy = fy1 - fy0;
-            w0 = (dx > 0.0f) ? (px - fx0) * f_rcp(dx) : 0.0f;
-            w1 = (dy > 0.0f) ? (py - fy0) * f_rcp(dy) : 0.0f;
+            w0 = (dx > 0.0f) ? (sx - fx0) * f_rcp(dx) : 0.0f;
+            w1 = (dy > 0.0f) ? (sy - fy0) * f_rcp(dy) : 0.0f;
             zf = fz1;
         } else if (primKind == 2u) { // LINE
             float dx = fx1 - fx0;
@@ -288,7 +290,9 @@ void cs_main(u32x4 vram, u32x4 luts, u32x4 scene,
             hit &= (dstBit == datm) ? 1u : 0u;
         }
 
-        u32 zVal = (u32)clamp_i32((i32)(zf + 0.5f), 0, 65535);
+        u32 depthFormat = (testReg >> 20) & 3u;
+        u32 maxZ = depthFormat == 0u ? 0xFFFFFFFFu : (depthFormat == 1u ? 0xFFFFFFu : 0xFFFFu);
+        u32 zVal = zf >= (float)maxZ ? maxZ : (zf > 0.0f ? (u32)zf : 0u);
         u32 zte = (testReg >> 16) & 1u;
         u32 ztst = (testReg >> 17) & 3u;
         if (zte) {

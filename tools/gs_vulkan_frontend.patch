@@ -3,6 +3,11 @@
 @@ -1 +1,2 @@
 +#include "native/parallel_gs.h"
  #include "runtime/gs/gs_frontend.h"
+@@ -612,1 +613,3 @@
+-        const size_t sourceRowBytes = static_cast<size_t>(kHostFrameWidth) * 4u;
++        const size_t sourceRowBytes = m_hostPresentationFrame.size() == outPixels.size()
++                                          ? packedRowBytes
++                                          : static_cast<size_t>(kHostFrameWidth) * 4u;
 @@ -646,2 +647,4 @@
 
 +    if (auto* gpu = dynamic_cast<GradiusGifBackend*>(m_backend.get())) gpu->packet(data, sizeBytes);

@@ -97,22 +97,6 @@ void write_guest_slow(uint32_t addr, unsigned width, uint64_t value) {
     memcpy(ram + addr, &value, width);
 }
 
-// Little-endian LDL/LDR/SDL/SDR merge bytes up to the aligned boundary.
-void merge_unaligned(uint32_t addr, unsigned reg, unsigned width, int left, int store) {
-    unsigned offset = addr & (width - 1);
-    unsigned count = left ? offset + 1 : width - offset;
-    uint32_t first = left ? addr - offset : addr;
-    unsigned reg_offset = left ? width - count : 0;
-    for (unsigned i = 0; i < count; ++i) {
-        unsigned shift = 8 * (reg_offset + i);
-        if (store) write_guest(first + i, 1, r[reg].low >> shift);
-        else {
-            uint64_t byte = read_guest(first + i, 1);
-            r[reg].low = (r[reg].low & ~(UINT64_C(255) << shift)) | (byte << shift);
-        }
-    }
-    if (!store && width == 4) r[reg].low = sx32(r[reg].low);
-}
 static unsigned kernel_calls(void) {
 #include "startup_calls.inc"
 }

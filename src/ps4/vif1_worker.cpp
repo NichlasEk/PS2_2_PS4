@@ -1,6 +1,9 @@
 #include "vif1_worker.h"
 
 #include <array>
+#ifdef GOW2_WAYLAND
+#include <chrono>
+#endif
 #include <atomic>
 #include <condition_variable>
 #include <cstring>
@@ -27,6 +30,9 @@ GsPacketFn g_packetHandler;
 static inline uint64_t nowUs() {
 #ifdef __ORBIS__
     return sceKernelGetProcessTime();
+#elif defined(GOW2_WAYLAND)
+    using namespace std::chrono;
+    return duration_cast<microseconds>(steady_clock::now().time_since_epoch()).count();
 #else
     return 0u;
 #endif

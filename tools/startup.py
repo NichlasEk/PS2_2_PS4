@@ -58,7 +58,12 @@ def statement(word, addr):
         return f'r[{rt}].low = 0;'
     if word == 15 or (op == 47 and rt in (0x10, 0x14, 0x18)):  # Coherent host RAM: order EE cache writebacks.
         return 'atomic_thread_fence(memory_order_seq_cst);'
+    if op == 0x33:  # PREF is a cache hint with no architectural memory access.
+        return ';'
     rd, fn, shift = word >> 11 & 31, word & 63, word >> 6 & 31
+    if op in (0, 28) and fn in (0x11, 0x13) and rt == rd == shift == 0:  # MTHI/MTLO, either accumulator
+        target = 'hi' if fn == 0x11 else 'lo'
+        return f'{target}[{int(op == 28)}] = r[{rs}].low;'
     if op == 10:
         return f'r[{rt}].low = (int64_t)r[{rs}].low < {disp};'
     if op == 14:
@@ -121,9 +126,10 @@ def statement(word, addr):
         left = int(op in (26, 34, 42, 44))
         store = int(op in (42, 44, 45, 46))
         return f'merge_unaligned({ea}, {rt}, {width}, {left}, {store});'
-    if op == 28 and word & 2047 == 0x048:  # PSUBW
+    if op == 28 and word & 2047 in (0x008, 0x048):  # PADDW, PSUBW
+        operator = '+' if word & 2047 == 0x008 else '-'
         return (f'{{ uint32_t a[4], b[4]; memcpy(a, &r[{rs}], 16); memcpy(b, &r[{rt}], 16); '
-                f'for (unsigned i = 0; i < 4; ++i) a[i] -= b[i]; memcpy(&r[{rd}], a, 16); }}')
+                f'for (unsigned i = 0; i < 4; ++i) a[i] {operator}= b[i]; memcpy(&r[{rd}], a, 16); }}') if rd else ';'
     if op == 28 and word & 2047 == 0x248:  # PSUBB
         return f'r[{rd}] = subtract_bytes(r[{rs}], r[{rt}]);'
     if op == 28 and word & 2047 == 0x4c9:  # PXOR
@@ -139,8 +145,24 @@ def statement(word, addr):
         repeat = 'UINT64_C(0x0001000100010001)'
         return (f'r[{rd}] = (Reg){{(uint16_t)r[{rt}].low * {repeat}, '
                 f'(uint16_t)r[{rt}].high * {repeat}}};')
+    if op == 28 and word & 2047 in (0x488, 0x4a8):  # PEXTLW, PEXTUW
+        half = 'high' if word & 2047 == 0x4a8 else 'low'
+        return f'r[{rd}] = guest_pextw(r[{rs}].{half}, r[{rt}].{half});' if rd else ';'
+    if op == 28 and word & 2047 in (0x588, 0x5a8):  # PEXTLH, PEXTUH
+        half = 'high' if word & 2047 == 0x5a8 else 'low'
+        return f'r[{rd}] = guest_pexth(r[{rs}].{half}, r[{rt}].{half});' if rd else ';'
+    if op == 28 and word & 2047 == 0x0a8:  # PCEQW
+        return f'r[{rd}] = guest_pceqw(r[{rs}], r[{rt}]);' if rd else ';'
+    if op == 28 and word & 2047 == 0x5c8:  # PPACH
+        return f'r[{rd}] = (Reg){{guest_pack_halfwords(r[{rt}]), guest_pack_halfwords(r[{rs}])}};' if rd else ';'
+    if op == 28 and word & 2047 == 0x4c8:  # PPACW
+        return f'r[{rd}] = guest_ppacw(r[{rs}], r[{rt}]);' if rd else ';'
     if op == 28 and word & 2047 == 0x389:  # PCPYLD
         return f'r[{rd}] = (Reg){{r[{rt}].low, r[{rs}].low}};'
+    if op == 28 and word & 2047 == 0x789:  # PEXEW
+        return f'r[{rd}] = guest_pexew(r[{rt}]);' if rd else ';'
+    if op == 28 and word & 2047 == 0x709:  # PMULTH
+        return f'guest_pmulth({rd}, r[{rs}], r[{rt}]);'
     if op == 28 and word & 2047 == 0x7c9:  # PROT3W
         return f'r[{rd}] = guest_prot3w(r[{rt}]);'
     if op == 28 and word & 2047 == 0x4a9:  # POR
@@ -148,6 +170,10 @@ def statement(word, addr):
     if op == 28 and word & 2047 in (0x108, 0x188, 0x1c8, 0x1e8):  # PADDH, PCGTH, PMAXH, PMINH
         mop = {0x108: 0, 0x188: 1, 0x1c8: 2, 0x1e8: 3}[word & 2047]
         return f'r[{rd}] = mmi_half_op(r[{rs}], r[{rt}], {mop});'
+    if op == 28 and rs == 0 and fn in (0x3c, 0x3e, 0x3f):  # PSLLW, PSRLW, PSRAW
+        intrinsic = {0x3c: '_mm_slli_epi32', 0x3e: '_mm_srli_epi32', 0x3f: '_mm_srai_epi32'}[fn]
+        return (f'{{ __m128i lanes; memcpy(&lanes, &r[{rt}], 16); lanes = {intrinsic}(lanes, {shift}); '
+                f'memcpy(&r[{rd}], &lanes, 16); }}') if rd else ';'
     if op == 28 and fn in (0x34, 0x36, 0x37):  # PSLLH, PSRLH, PSRAH
         sop = {0x34: 0, 0x36: 1, 0x37: 2}[fn]
         return f'r[{rd}] = mmi_shift_h(r[{rt}], {shift}, {sop});'
@@ -200,14 +226,35 @@ def statement(word, addr):
         dest = rs & 15
         to_acc = 1 if fn >= 0x3c else 0
         vfn = ((shift << 2) | (fn & 3)) if to_acc else fn
+        if to_acc and 0x10 <= vfn <= 0x17:  # VITOF / VFTOI
+            frac = (0, 4, 12, 15)[vfn & 3]
+            return f'vu_convert_lanes({rt}, {rd}, {dest}, {frac}, {int(vfn >= 0x14)});'
+        if to_acc and vfn == 0x1d:  # VABS
+            return ' '.join(f'vf[{rt}][{i}] = __builtin_fabsf(vf[{rd}][{i}]);'
+                            for i in range(4) if rt and dest & (8 >> i)) or ';'
+        if vfn == 0x2e:  # VOPMULA and VOPMSUB
+            return f'vu_outer_product({shift}, {rd}, {rt}, {dest}, {to_acc});'
         if to_acc and vfn == 0x1f:  # VCLIPw
             return f'vu_vclip({rd}, {rt});'
         if to_acc and vfn == 0x2f:  # VNOP
             return ';'
+        if to_acc and vfn in (0x30, 0x31):  # VMOVE, VMR32
+            if not rt or (rd == rt and vfn == 0x30):
+                return ';'
+            return f'vu_move_lanes({rt}, {rd}, {dest}, {int(vfn == 0x31)});'
         if to_acc and vfn == 0x38:  # VDIV
             return f'vq = guest_fdiv(vf[{rd}][{rs & 3}], vf[{rt}][{(rs >> 2) & 3}]);'
+        if to_acc and vfn == 0x39:  # VSQRT
+            return f'vq = guest_fsqrt(vf[{rt}][{(rs >> 2) & 3}]);'
+        if to_acc and vfn == 0x3a:  # VRSQRT
+            return f'vq = guest_fdiv(vf[{rd}][{rs & 3}], guest_fsqrt(vf[{rt}][{(rs >> 2) & 3}]));'
         if to_acc and vfn == 0x3b:  # VWAITQ
             return ';'
+        if not to_acc and vfn in (0x2b, 0x2f):  # VMAX, VMINI
+            return ' '.join(f'vf[{shift}][{i}] = guest_minmax(vf[{rd}][{i}], vf[{rt}][{i}], {int(vfn == 0x2b)});'
+                            for i in range(4) if shift and dest & (8 >> i)) or ';'
+        if not to_acc and 0x10 <= vfn <= 0x17:  # VMAXbc, VMINIbc
+            return f'vu_minmax_bc({shift}, {rd}, {rt}, {dest}, {vfn & 3}, {int(vfn < 0x14)});'
         bc_ops = {0x00: 0, 0x04: 1, 0x08: 3, 0x0c: 4, 0x18: 2}
         if (vfn & ~3) in bc_ops:
             return f'vu_arith({bc_ops[vfn & ~3]}, {to_acc}, {shift}, {rd}, {rt}, {dest}, 1, {vfn & 3});'
@@ -227,6 +274,8 @@ def statement(word, addr):
     if op == 17 and rs == 16 and fn in (0, 1, 2, 3):
         operation = ('fadd', 'fsub', 'fmul', 'fdiv')[fn]
         return f'f[{shift}] = guest_{operation}(f[{rd}], f[{rt}]);'
+    if op == 17 and rs == 16 and fn in (0x28, 0x29):  # MAX.S / MIN.S
+        return f'f[{shift}] = guest_minmax(f[{rd}], f[{rt}], {int(fn == 0x28)});'
     if op == 17 and rs == 16 and rd == 0 and fn == 4:  # SQRT.S (R5900 uses ft)
         return f'f[{shift}] = guest_fsqrt(f[{rt}]);'
     if op == 17 and rs == 16 and shift == 0 and fn in (24, 25, 26):
@@ -314,7 +363,7 @@ def emit_kernel_calls(elf, offset, base, pc, output):
     raise ValueError('Kernel init exceeded probe instruction bound')
 
 
-def emit_block(elf, offset, base, start, end, output, *, calls=None, exits=(), syscall="runtime_syscall"):
+def emit_block(elf, offset, base, start, end, output, *, calls=None, exits=(), syscall="runtime_syscall", indirect_exits=()):
     """Translate one bounded function, including R5900 branch-likely delay slots."""
     words = {pc: struct.unpack_from('<I', elf, offset + pc - base)[0]
              for pc in range(start, end, 4)}
@@ -331,7 +380,9 @@ def emit_block(elf, offset, base, start, end, output, *, calls=None, exits=(), s
             labels.add(target)
             cond = '==' if op in (4, 20) else '!='
             test = f'r[{word >> 21 & 31}].low {cond} r[{word >> 16 & 31}].low'
-            delay = statement(words[pc + 4], pc + 4)
+            slot = words[pc + 4]
+            # Some EE division guards put BREAK in a branch-likely delay slot.
+            delay = 'abort();' if slot & 0xfc00003f == 13 else statement(slot, pc + 4)
             if op == 7:
                 test = f'(int64_t)r[{word >> 21 & 31}].low > 0'
             if op == 1:
@@ -357,6 +408,17 @@ def emit_block(elf, offset, base, start, end, output, *, calls=None, exits=(), s
                 code[pc] = f'{link} if ({calls[target]}() != 0x{pc+8:x}) abort();'
             else:
                 raise ValueError(f'Unexpected guest call at {pc:#x}')
+        elif pc in indirect_exits:
+            if word & 0xfc1f07ff != 9:
+                raise ValueError(f'Expected JALR at {pc:#x}')
+            rs, rd = word >> 21 & 31, word >> 11 & 31
+            delay = statement(words[pc + 4], pc + 4)
+            link = f'r[{rd}].low = 0x{pc+8:x};' if rd else ''
+            code[pc] = f'{{ unsigned target = (unsigned)r[{rs}].low; {link} {delay} return target; }}'
+        elif word == 0x42000018:  # ERET has no delay slot.
+            code[pc] = 'return guest_eret();'
+            pc += 4
+            continue
         elif word == 0x03e00008:
             delay = statement(words[pc + 4], pc + 4)
             code[pc] = f'{{ unsigned ret = (unsigned)r[31].low; {delay} return ret; }}'

@@ -3,6 +3,83 @@ from collections import deque
 import struct
 
 
+def reachable_blocks(pending, word, allowed, statement, adjust_branch=None):
+    """Translate direct successors and leave indirect destinations to the caller."""
+    pending = deque(pending)
+    blocks = {}
+    def delay_slot(pc):
+        instruction = word(pc)
+        if instruction >> 26 == 0 and instruction & 63 == 13:
+            # A compiler divide guard executes BREAK only if the divisor is zero.
+            return f'*unknown_pc = 0x{pc:x}; return 0x{pc:x};'
+        if instruction == 12:
+            raise ValueError("Syscall in delay slot requires scheduler transfer")
+        return statement(instruction, pc)
+
+    def destination(pc):
+        pending.append(pc)
+        return f'0x{pc:x}u'
+
+    while pending:
+        start = pending.popleft()
+        if start in blocks or not allowed(start):
+            continue
+        lines = blocks[start] = []
+        pc = start
+        while True:
+            w = word(pc)
+            op, rs, rt, fn = w >> 26, w >> 21 & 31, w >> 16 & 31, w & 63
+            try:
+                if w == 0x42000018:
+                    lines.append('return guest_eret();')
+                    break
+                if w == 12:
+                    lines.append(f'*syscall_pc = 0x{pc:x}; return {destination(pc + 4)};')
+                    break
+                if op in (2, 3) or (op == 0 and fn in (8, 9)):
+                    indirect = op == 0
+                    delay = delay_slot(pc + 4)
+                    target = f'(uint32_t)r[{rs}].low' if indirect else destination((w & 0x3ffffff) << 2)
+                    lines.append(f'unsigned target = {target};')
+                    if op == 3 or (indirect and fn == 9):
+                        rd = (w >> 11 & 31) if indirect else 31
+                        lines.append(f'r[{rd}].low = {destination(pc + 8)};')
+                    lines.extend([delay, 'return target;'])
+                    break
+                cop_branch = op in (16, 17) and rs == 8 and rt < 4
+                if cop_branch or op in (4, 5, 6, 7, 20, 21, 22, 23) or (op == 1 and rt in (0, 1, 2, 3)):
+                    disp = struct.unpack('<h', struct.pack('<H', w & 65535))[0]
+                    if cop_branch and op == 16:
+                        mask = '(read_guest(0x1000e020u, 4) & 0x3ffu)'
+                        unfinished = f'({mask} & ~read_guest(0x1000e010u, 4))'
+                        cond = unfinished + (' == 0' if rt & 1 else ' != 0')
+                    elif cop_branch:
+                        cond = '(fcr_written & (1u << 23)) ' + ('!= 0' if rt & 1 else '== 0')
+                    elif op in (4, 5, 20, 21):
+                        cmp = '==' if op in (4, 20) else '!='
+                        cond = f'r[{rs}].low {cmp} r[{rt}].low'
+                    else:
+                        cmp = {6: '<=', 7: '>', 22: '<=', 23: '>'}.get(op, '<' if rt in (0, 2) else '>=')
+                        cond = f'(int64_t)r[{rs}].low {cmp} 0'
+                    delay = delay_slot(pc + 4)
+                    if adjust_branch:
+                        cond, delay = adjust_branch(pc, cond, delay)
+                    lines.append(f'int taken = {cond};')
+                    if op in (20, 21, 22, 23) or ((op == 1 or cop_branch) and rt in (2, 3)):
+                        delay = 'if (taken) { ' + delay + ' }'
+                    lines.extend([delay, f'return taken ? {destination(pc+4+4*disp)} : {destination(pc+8)};'])
+                    break
+                lines.append(statement(w, pc))
+            except ValueError:
+                lines.append(f'*unknown_pc = 0x{pc:x}; return 0x{pc:x};')
+                break
+            pc += 4
+            if pc - start >= 256:
+                lines.append(f'return {destination(pc)};')
+                break
+    return blocks
+
+
 def generate(elf, offset, base, build, statement):
     # Observed indirect calls, scheduler callbacks, relocated syscall entries
     # and saved return addresses at the handoff from the startup probe.
@@ -14,8 +91,6 @@ def generate(elf, offset, base, build, statement):
         0x1c3cd0, 0x1c3d20, 0x1c3ff0, 0x1c5430, 0x1c9d20, 0x289b40,
         0x80075000,
     ])
-    blocks = {}
-
     def word(pc):
         if 0x80075000 <= pc < 0x80075330:
             pc = 0x3e7468 + pc - 0x80075000
@@ -68,74 +143,17 @@ def generate(elf, offset, base, build, statement):
         if base <= target < 0x471100 and target % 16 == 0:
             pending.append(target)
 
-    def delay_slot(pc):
-        instruction = word(pc)
-        if instruction >> 26 == 0 and instruction & 63 == 13:
-            # A compiler divide guard executes BREAK only if the divisor is zero.
-            return f'*unknown_pc = 0x{pc:x}; return 0x{pc:x};'
-        if instruction == 12:
-            raise ValueError("Syscall in delay slot requires scheduler transfer")
-        return statement(instruction, pc)
+    def gradius_branch(pc, cond, delay):
+        if (pc + 4) in (0x287c3c, 0x2885bc):
+            delay = 'if (!gradius_cheat_inf_lives) { ' + delay + ' }'
+        if pc == 0x2c725c:
+            cond = f'gradius_cheat_invincible ? 1 : ({cond})'
+        return cond, delay
 
-    def destination(pc):
-        pending.append(pc)
-        return f'0x{pc:x}u'
+    def in_text(pc):
+        return base <= pc < 0x471100 or 0x80075000 <= pc < 0x80075330
 
-    while pending:
-        start = pending.popleft()
-        if start in blocks or not (base <= start < 0x471100 or 0x80075000 <= start < 0x80075330):
-            continue
-        lines = blocks[start] = []
-        pc = start
-        while True:
-            w = word(pc)
-            op, rs, rt, fn = w >> 26, w >> 21 & 31, w >> 16 & 31, w & 63
-            try:
-                if w == 0x42000018:
-                    lines.append('return guest_eret();')
-                    break
-                if w == 12:
-                    lines.append(f'*syscall_pc = 0x{pc:x}; return {destination(pc + 4)};')
-                    break
-                if op in (2, 3) or (op == 0 and fn in (8, 9)):
-                    indirect = op == 0
-                    delay = delay_slot(pc + 4)
-                    target = f'(uint32_t)r[{rs}].low' if indirect else destination((w & 0x3ffffff) << 2)
-                    lines.append(f'unsigned target = {target};')
-                    if op == 3 or (indirect and fn == 9):
-                        rd = (w >> 11 & 31) if indirect else 31
-                        lines.append(f'r[{rd}].low = {destination(pc + 8)};')
-                    lines.extend([delay, 'return target;'])
-                    break
-                cop1_branch = op == 17 and rs == 8 and rt < 4
-                if cop1_branch or op in (4, 5, 6, 7, 20, 21, 22, 23) or (op == 1 and rt in (0, 1, 2, 3)):
-                    disp = struct.unpack('<h', struct.pack('<H', w & 65535))[0]
-                    if cop1_branch:
-                        cond = '(fcr_written & (1u << 23)) ' + ('!= 0' if rt & 1 else '== 0')
-                    elif op in (4, 5, 20, 21):
-                        cmp = '==' if op in (4, 20) else '!='
-                        cond = f'r[{rs}].low {cmp} r[{rt}].low'
-                    else:
-                        cmp = {6: '<=', 7: '>', 22: '<=', 23: '>'}.get(op, '<' if rt in (0, 2) else '>=')
-                        cond = f'(int64_t)r[{rs}].low {cmp} 0'
-                    delay = delay_slot(pc + 4)
-                    if (pc + 4) in (0x287c3c, 0x2885bc):
-                        delay = 'if (!gradius_cheat_inf_lives) { ' + delay + ' }'
-                    if pc == 0x2c725c:
-                        cond = f'gradius_cheat_invincible ? 1 : ({cond})'
-                    lines.append(f'int taken = {cond};')
-                    if op in (20, 21, 22, 23) or ((op == 1 or cop1_branch) and rt in (2, 3)):
-                        delay = 'if (taken) { ' + delay + ' }'
-                    lines.extend([delay, f'return taken ? {destination(pc+4+4*disp)} : {destination(pc+8)};'])
-                    break
-                lines.append(statement(w, pc))
-            except ValueError:
-                lines.append(f'*unknown_pc = 0x{pc:x}; return 0x{pc:x};')
-                break
-            pc += 4
-            if pc - start >= 256:
-                lines.append(f'return {destination(pc)};')
-                break
+    blocks = reachable_blocks(pending, word, in_text, statement, gradius_branch)
     # Small source files keep the C compiler's peak memory bounded. Unchanged
     # partitions retain their timestamps so Ninja can reuse their objects.
     def write(path, data):

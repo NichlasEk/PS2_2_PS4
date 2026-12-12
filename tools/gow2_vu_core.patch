@@ -1,0 +1,94 @@
+--- a/ps2_vu1_core.cpp
++++ b/ps2_vu1_core.cpp
+@@ -1005,17 +1005,20 @@
+                     ready = std::max(ready, m_vfReady[access.reg][component]);
+             }
+         }
+-        for (uint32_t reg = 1; reg < m_viReady.size(); ++reg)
+-        {
+-            if ((usage->viRead & (1u << reg)) != 0u)
+-                ready = std::max(ready, m_viReady[reg]);
+-        }
+-        for (uint32_t component = 0; component < 4u; ++component)
+-        {
+-            if ((usage->accRead & laneForComponent(component)) != 0u)
+-                ready = std::max(ready, m_accReady[component]);
+-        }
+-    }
++    }
++
++    // Only the integer registers actually read by the pair can delay issue.
++    uint32_t viReads = (decoded.upperUsage.viRead | decoded.lowerUsage.viRead) & 0xFFFEu;
++    while (viReads != 0u)
++    {
++        const unsigned reg = __builtin_ctz(viReads);
++        ready = std::max(ready, m_viReady[reg]);
++        viReads &= viReads - 1u;
++    }
++    const unsigned accReads = decoded.upperUsage.accRead | decoded.lowerUsage.accRead;
++    for (unsigned component = 0; component < 4u; ++component)
++        if ((accReads & laneForComponent(component)) != 0u)
++            ready = std::max(ready, m_accReady[component]);
+ 
+     if (decoded.lowerUsage.pipeline == PipelineFdiv && m_fdiv.valid)
+         ready = std::max(ready, m_fdiv.readyCycle);
+@@ -1436,12 +1439,12 @@
+     case 0x74:
+     case 0x75:
+     case 0x76:
+-    case 0x77:
++    case 0x79:
+     case 0x78:
+-    case 0x79:
++    case 0x7C:
+     case 0x7A:
+-    case 0x7C:
+     case 0x7D:
++    case 0x7E:
+         if (m_unit == Unit::VU0)
+         {
+             usage.reserved = true;
+@@ -1455,7 +1458,7 @@
+             break;
+         case 0x71:
+         case 0x72:
+-        case 0x77:
++        case 0x79:
+             usage.latency = 18u;
+             break;
+         case 0x73:
+@@ -1463,7 +1466,7 @@
+             break;
+         case 0x74:
+         case 0x75:
+-        case 0x7C:
++        case 0x7D:
+             usage.latency = 54u;
+             break;
+         case 0x76:
+@@ -1471,10 +1474,10 @@
+         case 0x7A:
+             usage.latency = 12u;
+             break;
+-        case 0x79:
++        case 0x7C:
+             usage.latency = 29u;
+             break;
+-        case 0x7D:
++        case 0x7E:
+             usage.latency = 44u;
+             break;
+         default:
+@@ -1633,9 +1636,11 @@
+     const bool useVuRounding = std::fesetround(FE_TOWARDZERO) == 0;
+     const uint64_t budgetEnd = m_cycle + maxCycles;
+     bool programEnded = false;
++    // Subsequent cycle boundaries commit in advanceOneCycle before PATH1 runs.
++    if (m_cycle < budgetEnd && !m_stopRequested)
++        commitReadyPipelines();
+     while (m_cycle < budgetEnd && !m_stopRequested)
+     {
+-        commitReadyPipelines();
+         if (m_state.pc + 8u > codeSize)
+             break;
+ 
